@@ -1,0 +1,141 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { capOutput } from '../core/budget.js';
+import { DEFAULT_SKIP_DIRS } from '../core/fs-utils.js';
+
+export interface SnapshotOptions {
+  maxChars?: number;
+}
+
+function runGitReadOnly(cwd: string, args: string[]): string | null {
+  try {
+    const out = execFileSync('git', args, {
+      cwd,
+      timeout: 1000,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    return out.trim();
+  } catch {
+    return null;
+  }
+}
+
+function detectManifests(cwd: string): string[] {
+  const lines: string[] = [];
+
+  const pkgPath = path.join(cwd, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+        name?: string;
+        packageManager?: string;
+        scripts?: Record<string, string>;
+      };
+      const scriptKeys = pkg.scripts ? Object.keys(pkg.scripts).slice(0, 10) : [];
+      const pm = pkg.packageManager ? ` (${pkg.packageManager})` : '';
+      lines.push(`Node${pm}: ${pkg.name ?? path.basename(cwd)}${scriptKeys.length ? ` | scripts: ${scriptKeys.join(', ')}` : ''}`);
+    } catch {
+      lines.push('Node: package.json (unparseable)');
+    }
+  }
+
+  const markers: Array<[string, string]> = [
+    ['tsconfig.json', 'TypeScript'],
+    ['pyproject.toml', 'Python (pyproject.toml)'],
+    ['Cargo.toml', 'Rust (Cargo.toml)'],
+    ['go.mod', 'Go (go.mod)'],
+    ['composer.json', 'PHP (composer.json)'],
+    ['Makefile', 'Make'],
+  ];
+
+  const found = markers
+    .filter(([file]) => fs.existsSync(path.join(cwd, file)))
+    .map(([, label]) => label);
+  if (found.length > 0) {
+    lines.push(`Stack: ${found.join(', ')}`);
+  }
+
+  return lines;
+}
+
+function collectDepthTwoTree(cwd: string, maxEntries = 40): string[] {
+  const out: string[] = [];
+  let topEntries: fs.Dirent[];
+  try {
+    topEntries = fs.readdirSync(cwd, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+
+  topEntries.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+
+  for (const entry of topEntries) {
+    if (out.length >= maxEntries) break;
+    if (entry.name.startsWith('.env')) continue; // never surface env file names/details unnecessarily
+    if (DEFAULT_SKIP_DIRS.has(entry.name)) continue;
+
+    if (!entry.isDirectory()) {
+      out.push(entry.name);
+      continue;
+    }
+
+    let children: fs.Dirent[] = [];
+    try {
+      children = fs.readdirSync(path.join(cwd, entry.name), { withFileTypes: true })
+        .filter((c) => !c.name.startsWith('.env') && !DEFAULT_SKIP_DIRS.has(c.name))
+        .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+    } catch {
+      children = [];
+    }
+
+    const preview = children.slice(0, 8).map((c) => (c.isDirectory() ? `${c.name}/` : c.name));
+    const more = children.length > 8 ? `, +${children.length - 8} more` : '';
+    out.push(preview.length > 0 ? `${entry.name}/ (${preview.join(', ')}${more})` : `${entry.name}/`);
+  }
+
+  return out;
+}
+
+/**
+ * Build a compact read-only workspace snapshot for session-start hooks.
+ * Never reads `.env*` files or secrets.
+ */
+export function buildWorkspaceSnapshot(cwd: string, opts: SnapshotOptions = {}): string {
+  const maxChars = opts.maxChars ?? 2200;
+  const resolvedCwd = path.resolve(cwd);
+  if (!fs.existsSync(resolvedCwd)) {
+    return `[turnless snapshot] Workspace path not found: ${resolvedCwd}`;
+  }
+
+  const sections: string[] = [`[turnless workspace snapshot: ${path.basename(resolvedCwd)}]`];
+
+  const manifests = detectManifests(resolvedCwd);
+  if (manifests.length > 0) {
+    sections.push(...manifests);
+  }
+
+  const branch = runGitReadOnly(resolvedCwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (branch) {
+    const status = runGitReadOnly(resolvedCwd, ['status', '--short']) ?? '';
+    const dirtyCount = status ? status.split(/\r?\n/).filter(Boolean).length : 0;
+    const commits = runGitReadOnly(resolvedCwd, ['log', '-n', '3', '--oneline']);
+    sections.push(`Git: ${branch}${dirtyCount > 0 ? ` (${dirtyCount} changed)` : ' (clean)'}`);
+    if (commits) {
+      sections.push(`Recent commits:\n${commits.split(/\r?\n/).map((l) => `  ${l}`).join('\n')}`);
+    }
+  }
+
+  const tree = collectDepthTwoTree(resolvedCwd, 40);
+  if (tree.length > 0) {
+    sections.push(`Layout:\n${tree.map((item) => `  ${item}`).join('\n')}`);
+  }
+
+  sections.push(
+    'Tip: Use turnless MCP tools to save turns & tokens: batch_search (multi-query + read-only git), outline (symbols), read_ranges (multi-file slices), apply_edits (atomic multi-file + verify), run_checks (concurrent checks).',
+  );
+
+  return capOutput(sections.join('\n'), maxChars).text;
+}

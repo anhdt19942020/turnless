@@ -1,0 +1,945 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+export const OVERSIZED_OUTPUT_CHARS = 8000;
+const SAVED_CALL_OVERHEAD_TOKENS = 30;
+const SAVED_TURN_OVERHEAD_TOKENS = 1500;
+const CHARS_PER_TOKEN = 4;
+
+export type ToolCategory = 'search' | 'read' | 'edit' | 'check' | 'other';
+
+export interface ParsedToolCall {
+  index: number;
+  turnIndex: number;
+  kind: ToolCategory;
+  orientationCandidate: boolean;
+  strongOrientation: boolean;
+}
+
+export interface BurstBreakdown {
+  searchBursts: number;
+  readBursts: number;
+  editVerifyBursts: number;
+  checkBursts: number;
+  coldStartBursts: number;
+}
+
+export interface SessionAnalysis {
+  host: 'claude' | 'omp';
+  totalToolCalls: number;
+  batchableCalls: number;
+  projectedTurnlessCalls: number;
+  callsSaved: number;
+  callsSavedPct: number;
+  estimatedTurnsSaved: number;
+  estimatedTokensSaved: number;
+  oversizedToolOutputs: number;
+  burstBreakdown: BurstBreakdown;
+}
+
+export interface HostAnalysisSummary {
+  sessionsAnalyzed: number;
+  totalToolCalls: number;
+  batchableCalls: number;
+  projectedTurnlessCalls: number;
+  callsSaved: number;
+  callsSavedPct: number;
+  estimatedTurnsSaved: number;
+  estimatedTokensSaved: number;
+  oversizedToolOutputs: number;
+  burstBreakdown: BurstBreakdown;
+}
+
+export interface OfflineBenchmarkReport {
+  schemaVersion: number;
+  generatedAt: string;
+  methodology: {
+    estimatedOnly: true;
+    charsPerToken: number;
+    savedCallOverheadTokens: number;
+    savedTurnOverheadTokens: number;
+    oversizedOutputCapChars: number;
+    note: string;
+  };
+  hosts: {
+    claude: HostAnalysisSummary;
+    omp: HostAnalysisSummary;
+  };
+  combined: HostAnalysisSummary;
+}
+
+interface RawToolInvocation {
+  turnIndex: number;
+  name: string;
+  input: Record<string, unknown>;
+}
+
+const MANIFEST_FILES = new Set([
+  'package.json',
+  'tsconfig.json',
+  'pyproject.toml',
+  'cargo.toml',
+  'go.mod',
+  'composer.json',
+  'makefile',
+  'readme.md',
+]);
+
+const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+  'status',
+  'log',
+  'diff',
+  'show',
+  'rev-parse',
+  'ls-files',
+  'describe',
+  'blame',
+]);
+
+const VERIFICATION_CMD_PATTERNS: RegExp[] = [
+  /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|typecheck|lint|check|verify|build)\b/i,
+  /^(?:npx|pnpx|bunx)?\s*tsc\b/i,
+  /^(?:npx\s+)?(?:eslint|prettier\s+--check|biome\s+check|vitest|jest|mocha|ava)\b/i,
+  /^node\s+--test\b/i,
+  /^(?:pytest|mypy|ruff\s+check|go\s+(?:test|vet)|cargo\s+(?:test|check|clippy)|phpunit|composer\s+test)\b/i,
+];
+
+const ORIENTATION_BASH_PATTERNS: RegExp[] = [
+  /^(?:ls|dir|tree|pwd)\b/i,
+  /^find\s+\S+(?:\s+-maxdepth\s+[123])?/i,
+  /^git\s+(?:status|log|branch|rev-parse)\b/i,
+];
+
+function roundOneDecimal(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return {};
+}
+
+function extractStringArg(input: Record<string, unknown>, keys: readonly string[]): string {
+  for (const key of keys) {
+    const value = input[key];
+    if (typeof value === 'string') {
+      return value;
+    }
+  }
+  return '';
+}
+
+function splitShellSegments(command: string): string[] {
+  return command
+    .split(/(?:&&|\|\||;)/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function hasUnsafeRedirection(command: string): boolean {
+  const withoutStderrRedirect = command.replace(/\d*>&\d+/g, '');
+  return /[<>]/.test(withoutStderrRedirect);
+}
+
+function isReadOnlyGitCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed || hasUnsafeRedirection(trimmed)) {
+    return false;
+  }
+  const segments = splitShellSegments(trimmed);
+  if (segments.length === 0) {
+    return false;
+  }
+  return segments.every((seg) => {
+    const match = /^git\s+(?:-C\s+\S+\s+)?([a-z-]+)(?:\s+(.*))?$/i.exec(seg);
+    if (!match) return false;
+    const sub = (match[1] ?? '').toLowerCase();
+    const rest = match[2] ?? '';
+    if (READ_ONLY_GIT_SUBCOMMANDS.has(sub)) {
+      return true;
+    }
+    if (sub === 'branch' || sub === 'tag') {
+      return !/\s(?:-[dDmMf]|--delete|--force|--move)\b/.test(` ${rest}`);
+    }
+    return false;
+  });
+}
+
+function isVerificationCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed || hasUnsafeRedirection(trimmed)) {
+    return false;
+  }
+  const segments = splitShellSegments(trimmed);
+  if (segments.length === 0) {
+    return false;
+  }
+  return segments.every((seg) => VERIFICATION_CMD_PATTERNS.some((pattern) => pattern.test(seg)));
+}
+
+function isOrientationBashCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed || hasUnsafeRedirection(trimmed)) {
+    return false;
+  }
+  const segments = splitShellSegments(trimmed);
+  if (segments.length === 0) {
+    return false;
+  }
+  return segments.every((seg) => ORIENTATION_BASH_PATTERNS.some((pattern) => pattern.test(seg)));
+}
+
+function isManifestPath(filePath: string): boolean {
+  if (!filePath) return false;
+  const base = path.posix.basename(filePath.replace(/\\/g, '/')).toLowerCase();
+  return MANIFEST_FILES.has(base);
+}
+
+function isBroadGlobPattern(pattern: string): boolean {
+  const clean = pattern.trim();
+  return clean === '*' || clean === '**/*' || clean === '**' || /^[^/\\]+\/\*$/.test(clean);
+}
+
+function classifyToolInvocation(raw: RawToolInvocation, index: number): ParsedToolCall {
+  const normalized = raw.name.trim().toLowerCase();
+
+  if (normalized === 'grep') {
+    return {
+      index,
+      turnIndex: raw.turnIndex,
+      kind: 'search',
+      orientationCandidate: false,
+      strongOrientation: false,
+    };
+  }
+
+  if (normalized === 'glob') {
+    const pattern = extractStringArg(raw.input, ['pattern', 'glob']);
+    return {
+      index,
+      turnIndex: raw.turnIndex,
+      kind: 'search',
+      orientationCandidate: isBroadGlobPattern(pattern),
+      strongOrientation: false,
+    };
+  }
+
+  if (normalized === 'read') {
+    const filePath = extractStringArg(raw.input, ['file_path', 'path']);
+    const manifest = isManifestPath(filePath);
+    return {
+      index,
+      turnIndex: raw.turnIndex,
+      kind: 'read',
+      orientationCandidate: manifest,
+      strongOrientation: manifest,
+    };
+  }
+
+  if (normalized === 'edit' || normalized === 'multiedit' || normalized === 'write') {
+    return {
+      index,
+      turnIndex: raw.turnIndex,
+      kind: 'edit',
+      orientationCandidate: false,
+      strongOrientation: false,
+    };
+  }
+
+  if (normalized === 'bash') {
+    const cmd = extractStringArg(raw.input, ['command', 'cmd']);
+    const orientationBash = isOrientationBashCommand(cmd);
+    if (isVerificationCommand(cmd)) {
+      return {
+        index,
+        turnIndex: raw.turnIndex,
+        kind: 'check',
+        orientationCandidate: false,
+        strongOrientation: false,
+      };
+    }
+    if (isReadOnlyGitCommand(cmd)) {
+      return {
+        index,
+        turnIndex: raw.turnIndex,
+        kind: 'search',
+        orientationCandidate: orientationBash,
+        strongOrientation: orientationBash,
+      };
+    }
+    return {
+      index,
+      turnIndex: raw.turnIndex,
+      kind: 'other',
+      orientationCandidate: orientationBash,
+      strongOrientation: orientationBash,
+    };
+  }
+
+  return {
+    index,
+    turnIndex: raw.turnIndex,
+    kind: 'other',
+    orientationCandidate: false,
+    strongOrientation: false,
+  };
+}
+
+function measureContentCharLength(content: unknown): number {
+  if (typeof content === 'string') {
+    return content.length;
+  }
+  if (Array.isArray(content)) {
+    let total = 0;
+    for (const part of content) {
+      if (typeof part === 'string') {
+        total += part.length;
+        continue;
+      }
+      const record = asRecord(part);
+      if (typeof record.text === 'string') {
+        total += record.text.length;
+      } else {
+        total += JSON.stringify(part ?? '').length;
+      }
+    }
+    return total;
+  }
+  if (content === null || content === undefined) {
+    return 0;
+  }
+  return JSON.stringify(content).length;
+}
+
+function countDistinctTurns(calls: readonly ParsedToolCall[]): number {
+  const turns = new Set<number>();
+  for (const call of calls) {
+    turns.add(call.turnIndex);
+  }
+  return turns.size;
+}
+
+function analyzeParsedCalls(
+  host: 'claude' | 'omp',
+  calls: readonly ParsedToolCall[],
+  oversizedOutputs: number,
+  oversizedExcessChars: number,
+): SessionAnalysis {
+  const totalToolCalls = calls.length;
+  if (totalToolCalls === 0) {
+    return {
+      host,
+      totalToolCalls: 0,
+      batchableCalls: 0,
+      projectedTurnlessCalls: 0,
+      callsSaved: 0,
+      callsSavedPct: 0,
+      estimatedTurnsSaved: 0,
+      estimatedTokensSaved: Math.floor(oversizedExcessChars / CHARS_PER_TOKEN),
+      oversizedToolOutputs: oversizedOutputs,
+      burstBreakdown: {
+        searchBursts: 0,
+        readBursts: 0,
+        editVerifyBursts: 0,
+        checkBursts: 0,
+        coldStartBursts: 0,
+      },
+    };
+  }
+
+  const consumed = new Array<boolean>(totalToolCalls).fill(false);
+  const breakdown: BurstBreakdown = {
+    searchBursts: 0,
+    readBursts: 0,
+    editVerifyBursts: 0,
+    checkBursts: 0,
+    coldStartBursts: 0,
+  };
+
+  let batchableCalls = 0;
+  let projectedForBursts = 0;
+  let estimatedTurnsSaved = 0;
+
+  // 1. Cold-start orientation burst within the first 3 turns (turnIndex 0..2).
+  const earlyOrientation = calls.filter((c) => c.turnIndex <= 2 && c.orientationCandidate);
+  const strongOrientationCount = earlyOrientation.filter((c) => c.strongOrientation).length;
+  if (earlyOrientation.length >= 2 && strongOrientationCount >= 1) {
+    for (const c of earlyOrientation) {
+      consumed[c.index] = true;
+    }
+    breakdown.coldStartBursts = 1;
+    batchableCalls += earlyOrientation.length;
+
+    const orientationTurns = new Set(earlyOrientation.map((c) => c.turnIndex));
+    for (const turn of orientationTurns) {
+      const hasRemainingInTurn = calls.some((c) => c.turnIndex === turn && !consumed[c.index]);
+      if (!hasRemainingInTurn) {
+        estimatedTurnsSaved += 1;
+      }
+    }
+  }
+
+  // 2. Edit + verify sequences -> collapsed into 1 apply_edits(verify) call.
+  let idx = 0;
+  while (idx < totalToolCalls) {
+    const current = calls[idx]!;
+    if (consumed[current.index] || current.kind !== 'edit') {
+      idx += 1;
+      continue;
+    }
+
+    const editRun: ParsedToolCall[] = [current];
+    let probe = idx + 1;
+    while (probe < totalToolCalls) {
+      const next = calls[probe]!;
+      if (consumed[next.index]) {
+        probe += 1;
+        continue;
+      }
+      if (next.kind === 'edit' && next.turnIndex - editRun[editRun.length - 1]!.turnIndex <= 1) {
+        editRun.push(next);
+        probe += 1;
+        continue;
+      }
+      break;
+    }
+
+    let checkCandidate: ParsedToolCall | undefined;
+    while (probe < totalToolCalls) {
+      const next = calls[probe]!;
+      if (consumed[next.index]) {
+        probe += 1;
+        continue;
+      }
+      if (next.kind === 'check' && next.turnIndex - editRun[editRun.length - 1]!.turnIndex <= 1) {
+        checkCandidate = next;
+      }
+      break;
+    }
+
+    if (checkCandidate) {
+      const group = [...editRun, checkCandidate];
+      for (const item of group) {
+        consumed[item.index] = true;
+      }
+      breakdown.editVerifyBursts += 1;
+      batchableCalls += group.length;
+      projectedForBursts += 1;
+      estimatedTurnsSaved += Math.max(0, countDistinctTurns(group) - 1);
+      idx = probe + 1;
+      continue;
+    }
+
+    idx = probe;
+  }
+
+  // 3. Search, multi-read, and multi-check bursts within/across adjacent turns,
+  // broken at edit boundaries or >1 turn gaps.
+  const targetKinds: ReadonlyArray<ToolCategory> = ['search', 'read', 'check'];
+  const activeGroups: Record<'search' | 'read' | 'check', ParsedToolCall[]> = {
+    search: [],
+    read: [],
+    check: [],
+  };
+
+  const flushKind = (kind: 'search' | 'read' | 'check'): void => {
+    const group = activeGroups[kind];
+    if (group.length >= 2) {
+      for (const item of group) {
+        consumed[item.index] = true;
+      }
+      if (kind === 'search') breakdown.searchBursts += 1;
+      if (kind === 'read') breakdown.readBursts += 1;
+      if (kind === 'check') breakdown.checkBursts += 1;
+      batchableCalls += group.length;
+      projectedForBursts += 1;
+      estimatedTurnsSaved += Math.max(0, countDistinctTurns(group) - 1);
+    }
+    activeGroups[kind] = [];
+  };
+
+  const flushAll = (): void => {
+    for (const kind of targetKinds) {
+      if (kind === 'search' || kind === 'read' || kind === 'check') {
+        flushKind(kind);
+      }
+    }
+  };
+
+  for (const call of calls) {
+    if (consumed[call.index]) {
+      flushAll();
+      continue;
+    }
+    if (call.kind === 'edit') {
+      flushAll();
+      continue;
+    }
+    if (call.kind === 'search' || call.kind === 'read' || call.kind === 'check') {
+      const existing = activeGroups[call.kind];
+      const prev = existing[existing.length - 1];
+      if (prev && call.turnIndex - prev.turnIndex > 1) {
+        flushKind(call.kind);
+      }
+      activeGroups[call.kind].push(call);
+      continue;
+    }
+    // An 'other' call in a later turn separates bursts.
+    for (const kind of ['search', 'read', 'check'] as const) {
+      const existing = activeGroups[kind];
+      const prev = existing[existing.length - 1];
+      if (prev && call.turnIndex - prev.turnIndex > 1) {
+        flushKind(kind);
+      }
+    }
+  }
+  flushAll();
+
+  const unbatchedCalls = totalToolCalls - batchableCalls;
+  const projectedTurnlessCalls = unbatchedCalls + projectedForBursts;
+  const callsSaved = totalToolCalls - projectedTurnlessCalls;
+  const callsSavedPct = roundOneDecimal((callsSaved / totalToolCalls) * 100);
+  const estimatedTokensSaved =
+    Math.floor(oversizedExcessChars / CHARS_PER_TOKEN) +
+    callsSaved * SAVED_CALL_OVERHEAD_TOKENS +
+    estimatedTurnsSaved * SAVED_TURN_OVERHEAD_TOKENS;
+
+  return {
+    host,
+    totalToolCalls,
+    batchableCalls,
+    projectedTurnlessCalls,
+    callsSaved,
+    callsSavedPct,
+    estimatedTurnsSaved,
+    estimatedTokensSaved,
+    oversizedToolOutputs: oversizedOutputs,
+    burstBreakdown: breakdown,
+  };
+}
+
+/**
+ * Pure parser and burst analyzer for Claude Code JSONL transcript lines.
+ */
+export function analyzeClaudeLines(lines: readonly string[]): SessionAnalysis {
+  const rawInvocations: RawToolInvocation[] = [];
+  let turnIndex = -1;
+  let lastMessageId = '';
+  let oversizedOutputs = 0;
+  let oversizedExcessChars = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    let entry: Record<string, unknown>;
+    try {
+      entry = asRecord(JSON.parse(trimmed));
+    } catch {
+      continue;
+    }
+
+    const message = asRecord(entry.message);
+    const role = typeof message.role === 'string' ? message.role : typeof entry.role === 'string' ? entry.role : '';
+    const content = Array.isArray(message.content)
+      ? message.content
+      : Array.isArray(entry.content)
+        ? entry.content
+        : [];
+
+    if (role === 'assistant' || entry.type === 'assistant') {
+      const toolUses = content.filter((item) => asRecord(item).type === 'tool_use');
+      if (toolUses.length > 0) {
+        const msgId = typeof message.id === 'string' ? message.id : '';
+        if (!msgId || msgId !== lastMessageId || turnIndex < 0) {
+          turnIndex += 1;
+          lastMessageId = msgId;
+        }
+        for (const item of toolUses) {
+          const rec = asRecord(item);
+          const name = typeof rec.name === 'string' ? rec.name : '';
+          if (!name) continue;
+          rawInvocations.push({
+            turnIndex,
+            name,
+            input: asRecord(rec.input),
+          });
+        }
+      }
+      continue;
+    }
+
+    for (const item of content) {
+      const rec = asRecord(item);
+      if (rec.type !== 'tool_result') continue;
+      const len = measureContentCharLength(rec.content);
+      if (len > OVERSIZED_OUTPUT_CHARS) {
+        oversizedOutputs += 1;
+        oversizedExcessChars += len - OVERSIZED_OUTPUT_CHARS;
+      }
+    }
+  }
+
+  const parsedCalls = rawInvocations.map((inv, index) => classifyToolInvocation(inv, index));
+  return analyzeParsedCalls('claude', parsedCalls, oversizedOutputs, oversizedExcessChars);
+}
+
+/**
+ * Pure parser and burst analyzer for OMP JSONL transcript lines.
+ */
+export function analyzeOmpLines(lines: readonly string[]): SessionAnalysis {
+  const rawInvocations: RawToolInvocation[] = [];
+  let turnIndex = -1;
+  let oversizedOutputs = 0;
+  let oversizedExcessChars = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    let entry: Record<string, unknown>;
+    try {
+      entry = asRecord(JSON.parse(trimmed));
+    } catch {
+      continue;
+    }
+
+    if (entry.type !== 'message') {
+      continue;
+    }
+
+    const message = asRecord(entry.message);
+    const role = typeof message.role === 'string' ? message.role : '';
+    const content = Array.isArray(message.content) ? message.content : [];
+
+    if (role === 'assistant') {
+      const toolCalls = content.filter((item) => {
+        const t = asRecord(item).type;
+        return t === 'toolCall' || t === 'tool_use';
+      });
+      if (toolCalls.length > 0) {
+        turnIndex += 1;
+        for (const item of toolCalls) {
+          const rec = asRecord(item);
+          const name = typeof rec.name === 'string' ? rec.name : '';
+          if (!name) continue;
+          const args = rec.arguments !== undefined ? asRecord(rec.arguments) : asRecord(rec.input);
+          rawInvocations.push({
+            turnIndex,
+            name,
+            input: args,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (role === 'toolResult' || role === 'tool') {
+      const len = measureContentCharLength(message.content);
+      if (len > OVERSIZED_OUTPUT_CHARS) {
+        oversizedOutputs += 1;
+        oversizedExcessChars += len - OVERSIZED_OUTPUT_CHARS;
+      }
+      continue;
+    }
+
+    if (role === 'user') {
+      for (const item of content) {
+        const rec = asRecord(item);
+        if (rec.type !== 'tool_result' && rec.type !== 'toolResult') continue;
+        const len = measureContentCharLength(rec.content);
+        if (len > OVERSIZED_OUTPUT_CHARS) {
+          oversizedOutputs += 1;
+          oversizedExcessChars += len - OVERSIZED_OUTPUT_CHARS;
+        }
+      }
+    }
+  }
+
+  const parsedCalls = rawInvocations.map((inv, index) => classifyToolInvocation(inv, index));
+  return analyzeParsedCalls('omp', parsedCalls, oversizedOutputs, oversizedExcessChars);
+}
+
+export function aggregateHostAnalyses(sessions: readonly SessionAnalysis[]): HostAnalysisSummary {
+  const breakdown: BurstBreakdown = {
+    searchBursts: 0,
+    readBursts: 0,
+    editVerifyBursts: 0,
+    checkBursts: 0,
+    coldStartBursts: 0,
+  };
+
+  let totalToolCalls = 0;
+  let batchableCalls = 0;
+  let projectedTurnlessCalls = 0;
+  let estimatedTurnsSaved = 0;
+  let estimatedTokensSaved = 0;
+  let oversizedToolOutputs = 0;
+
+  for (const session of sessions) {
+    totalToolCalls += session.totalToolCalls;
+    batchableCalls += session.batchableCalls;
+    projectedTurnlessCalls += session.projectedTurnlessCalls;
+    estimatedTurnsSaved += session.estimatedTurnsSaved;
+    estimatedTokensSaved += session.estimatedTokensSaved;
+    oversizedToolOutputs += session.oversizedToolOutputs;
+    breakdown.searchBursts += session.burstBreakdown.searchBursts;
+    breakdown.readBursts += session.burstBreakdown.readBursts;
+    breakdown.editVerifyBursts += session.burstBreakdown.editVerifyBursts;
+    breakdown.checkBursts += session.burstBreakdown.checkBursts;
+    breakdown.coldStartBursts += session.burstBreakdown.coldStartBursts;
+  }
+
+  const callsSaved = totalToolCalls - projectedTurnlessCalls;
+  const callsSavedPct = totalToolCalls > 0 ? roundOneDecimal((callsSaved / totalToolCalls) * 100) : 0;
+
+  return {
+    sessionsAnalyzed: sessions.length,
+    totalToolCalls,
+    batchableCalls,
+    projectedTurnlessCalls,
+    callsSaved,
+    callsSavedPct,
+    estimatedTurnsSaved,
+    estimatedTokensSaved,
+    oversizedToolOutputs,
+    burstBreakdown: breakdown,
+  };
+}
+
+export function buildOfflineReport(
+  claudeSessions: readonly SessionAnalysis[],
+  ompSessions: readonly SessionAnalysis[],
+): OfflineBenchmarkReport {
+  return {
+    schemaVersion: 1,
+    generatedAt: new Date().toISOString(),
+    methodology: {
+      estimatedOnly: true,
+      charsPerToken: CHARS_PER_TOKEN,
+      savedCallOverheadTokens: SAVED_CALL_OVERHEAD_TOKENS,
+      savedTurnOverheadTokens: SAVED_TURN_OVERHEAD_TOKENS,
+      oversizedOutputCapChars: OVERSIZED_OUTPUT_CHARS,
+      note: 'Estimated call, turn, and token savings derived from burst patterns; not billed telemetry.',
+    },
+    hosts: {
+      claude: aggregateHostAnalyses(claudeSessions),
+      omp: aggregateHostAnalyses(ompSessions),
+    },
+    combined: aggregateHostAnalyses([...claudeSessions, ...ompSessions]),
+  };
+}
+
+/**
+ * Throws if serialized report text leaks local paths, home directories, usernames, or hostnames.
+ */
+export function assertSanitizedReport(jsonText: string): void {
+  if (!jsonText || typeof jsonText !== 'string') {
+    throw new Error('Sanitization check failed: report text must be a non-empty string');
+  }
+
+  const lower = jsonText.toLowerCase();
+
+  if (/[a-z]:[\\/]/i.test(jsonText)) {
+    throw new Error('Sanitization check failed: Windows drive path detected');
+  }
+
+  const forbiddenPrefixes = ['/users/', '\\users\\', '/home/', '\\home\\', '/private/var/'];
+  for (const prefix of forbiddenPrefixes) {
+    if (lower.includes(prefix)) {
+      throw new Error(`Sanitization check failed: forbidden directory prefix (${prefix})`);
+    }
+  }
+
+  const home = os.homedir();
+  if (home) {
+    const homeVariants = new Set([
+      home.toLowerCase(),
+      home.replace(/\\/g, '/').toLowerCase(),
+      home.replace(/\\/g, '\\\\').toLowerCase(),
+    ]);
+    for (const variant of homeVariants) {
+      if (variant.length >= 3 && lower.includes(variant)) {
+        throw new Error('Sanitization check failed: local home directory detected');
+      }
+    }
+  }
+
+  const userCandidates = new Set<string>();
+  try {
+    const info = os.userInfo();
+    if (info.username) userCandidates.add(info.username);
+  } catch {
+    // userInfo may fail in minimal containers
+  }
+  if (process.env.USERNAME) userCandidates.add(process.env.USERNAME);
+  if (process.env.USER) userCandidates.add(process.env.USER);
+
+  for (const candidate of userCandidates) {
+    if (candidate.length >= 3 && lower.includes(candidate.toLowerCase())) {
+      throw new Error('Sanitization check failed: local username detected');
+    }
+  }
+
+  const hostname = os.hostname();
+  if (hostname && hostname.length >= 4 && lower.includes(hostname.toLowerCase())) {
+    throw new Error('Sanitization check failed: local hostname detected');
+  }
+}
+
+export function collectTranscriptFiles(
+  rootDir: string,
+  options: { excludeSubagents?: boolean; minBytes?: number } = {},
+): string[] {
+  const excludeSubagents = options.excludeSubagents ?? true;
+  const minBytes = options.minBytes ?? 256;
+
+  if (!fs.existsSync(rootDir)) {
+    return [];
+  }
+
+  const results: string[] = [];
+  const stack: string[] = [rootDir];
+
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      const fullPath = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        if (excludeSubagents && entry.name === 'subagents') {
+          continue;
+        }
+        stack.push(fullPath);
+        continue;
+      }
+
+      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) {
+        continue;
+      }
+      if (excludeSubagents && entry.name.startsWith('agent-')) {
+        continue;
+      }
+
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.size >= minBytes) {
+          results.push(fullPath);
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  results.sort();
+  return results;
+}
+
+function parseCliArgs(argv: readonly string[]): {
+  outPath?: string;
+  includeSubagents: boolean;
+  minCalls: number;
+} {
+  let outPath: string | undefined;
+  let includeSubagents = false;
+  let minCalls = 1;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--help' || arg === '-h') {
+      process.stdout.write('Usage: offline-analyze [--out <path>] [--include-subagents] [--min-calls <n>]\n');
+      process.exit(0);
+    }
+    if (arg === '--out' && argv[i + 1]) {
+      outPath = argv[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (arg === '--include-subagents') {
+      includeSubagents = true;
+      continue;
+    }
+    if (arg === '--min-calls' && argv[i + 1]) {
+      const parsed = Number(argv[i + 1]);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        minCalls = Math.floor(parsed);
+      }
+      i += 1;
+    }
+  }
+
+  return { outPath, includeSubagents, minCalls };
+}
+
+export function runOfflineCli(argv: readonly string[] = process.argv.slice(2)): void {
+  const opts = parseCliArgs(argv);
+  const home = os.homedir();
+  const claudeDir = path.join(home, '.claude', 'projects');
+  const ompDir = path.join(home, '.omp', 'agent', 'sessions');
+
+  const claudeFiles = collectTranscriptFiles(claudeDir, { excludeSubagents: !opts.includeSubagents });
+  const ompFiles = collectTranscriptFiles(ompDir, { excludeSubagents: !opts.includeSubagents });
+
+  const claudeSessions: SessionAnalysis[] = [];
+  for (const file of claudeFiles) {
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+    const analysis = analyzeClaudeLines(lines);
+    if (analysis.totalToolCalls >= opts.minCalls) {
+      claudeSessions.push(analysis);
+    }
+  }
+
+  const ompSessions: SessionAnalysis[] = [];
+  for (const file of ompFiles) {
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+    const analysis = analyzeOmpLines(lines);
+    if (analysis.totalToolCalls >= opts.minCalls) {
+      ompSessions.push(analysis);
+    }
+  }
+
+  const report = buildOfflineReport(claudeSessions, ompSessions);
+  const jsonText = `${JSON.stringify(report, null, 2)}\n`;
+  assertSanitizedReport(jsonText);
+
+  if (opts.outPath) {
+    const resolvedOut = path.resolve(opts.outPath);
+    fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+    fs.writeFileSync(resolvedOut, jsonText, 'utf8');
+    const summary = report.combined;
+    process.stdout.write(
+      `Offline benchmark complete: sessions=${summary.sessionsAnalyzed}, calls=${summary.totalToolCalls}, ` +
+        `projected=${summary.projectedTurnlessCalls}, saved=${summary.callsSaved} (${summary.callsSavedPct}%), ` +
+        `estTurnsSaved=${summary.estimatedTurnsSaved}, estTokensSaved=${summary.estimatedTokensSaved}, ` +
+        `oversizedOutputs=${summary.oversizedToolOutputs}\n`,
+    );
+    return;
+  }
+
+  process.stdout.write(jsonText);
+}
+
+function isMainEntry(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  const base = path.basename(entry).toLowerCase();
+  if (!base.startsWith('offline-analyze')) return false;
+  const left = import.meta.url;
+  const right = pathToFileURL(path.resolve(entry)).href;
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+if (isMainEntry()) {
+  runOfflineCli();
+}

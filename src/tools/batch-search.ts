@@ -1,0 +1,691 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { capOutput, clampMaxChars } from '../core/budget.js';
+import { isBinaryBuffer, walkFiles, type WalkFileEntry } from '../core/fs-utils.js';
+import { execArgs } from '../core/process.js';
+import { resolveSafePath, validateReadOnlyGitArgs } from '../core/safety.js';
+import type { McpToolDefinition, ToolCallResult } from '../mcp/server.js';
+
+type QueryType = 'text' | 'regex' | 'glob' | 'git';
+type OutputMode = 'content' | 'files_with_matches' | 'count';
+type SortBy = 'path' | 'mtime';
+
+interface SearchQueryInput {
+  type: QueryType;
+  pattern: string;
+  path?: string;
+  glob?: string;
+  caseSensitive?: boolean;
+  multiline?: boolean;
+  outputMode?: OutputMode;
+  contextLines?: number;
+  maxResults?: number;
+  sortBy?: SortBy;
+}
+
+interface SearchFileItem extends WalkFileEntry {
+  relFromSearchRoot: string;
+}
+
+const VALID_QUERY_TYPES = new Set<QueryType>(['text', 'regex', 'glob', 'git']);
+const VALID_OUTPUT_MODES = new Set<OutputMode>(['content', 'files_with_matches', 'count']);
+const VALID_SORT_BY = new Set<SortBy>(['path', 'mtime']);
+const MAX_QUERIES = 20;
+const DEFAULT_MAX_RESULTS = 40;
+const MAX_ALLOWED_RESULTS = 200;
+const MAX_CONTEXT_LINES = 10;
+const MAX_SEARCH_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_DISPLAY_LINE_CHARS = 500;
+
+let rgAvailablePromise: Promise<boolean> | null = null;
+
+function checkRgAvailable(cwd: string): Promise<boolean> {
+  if (!rgAvailablePromise) {
+    rgAvailablePromise = execArgs('rg', ['--version'], { cwd, timeoutMs: 2000 })
+      .then((res) => !res.timedOut && res.exitCode === 0)
+      .catch(() => false);
+  }
+  return rgAvailablePromise;
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(Math.max(Math.floor(value), min), max);
+}
+
+function truncateLine(line: string): string {
+  if (line.length <= MAX_DISPLAY_LINE_CHARS) return line;
+  return `${line.slice(0, MAX_DISPLAY_LINE_CHARS)}... [truncated]`;
+}
+
+/**
+ * Expand brace expressions like `*.{ts,tsx}` or `src/{a,{b,c}}.ts`.
+ */
+function expandBraces(pattern: string): string[] {
+  let depth = 0;
+  let openIdx = -1;
+  let closeIdx = -1;
+  const commaIndices: number[] = [];
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) openIdx = i;
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0 && openIdx !== -1) {
+        closeIdx = i;
+        break;
+      }
+    } else if (ch === ',' && depth === 1 && openIdx !== -1) {
+      commaIndices.push(i);
+    }
+  }
+
+  if (openIdx === -1 || closeIdx === -1) {
+    return [pattern];
+  }
+
+  const prefix = pattern.slice(0, openIdx);
+  const suffix = pattern.slice(closeIdx + 1);
+  const parts: string[] = [];
+  let start = openIdx + 1;
+
+  for (const commaIdx of commaIndices) {
+    parts.push(pattern.slice(start, commaIdx));
+    start = commaIdx + 1;
+  }
+  parts.push(pattern.slice(start, closeIdx));
+
+  const expanded: string[] = [];
+  for (const part of parts) {
+    for (const sub of expandBraces(`${prefix}${part}${suffix}`)) {
+      expanded.push(sub);
+    }
+  }
+  return expanded;
+}
+
+function globBranchToRegExpSource(branch: string, matchBasenameIfNoSlash: boolean): string {
+  let normalized = branch.replace(/\\/g, '/');
+  if (normalized.startsWith('./')) {
+    normalized = normalized.slice(2);
+  }
+  if (matchBasenameIfNoSlash && !normalized.includes('/')) {
+    normalized = `**/${normalized}`;
+  }
+
+  let regexSrc = '^';
+  let i = 0;
+  while (i < normalized.length) {
+    const ch = normalized[i]!;
+    if (ch === '*') {
+      if (normalized[i + 1] === '*') {
+        if (normalized[i + 2] === '/') {
+          regexSrc += '(?:.*/)?';
+          i += 3;
+          continue;
+        }
+        regexSrc += '.*';
+        i += 2;
+        continue;
+      }
+      regexSrc += '[^/]*';
+      i++;
+      continue;
+    }
+
+    if (ch === '?') {
+      regexSrc += '[^/]';
+      i++;
+      continue;
+    }
+
+    if (ch === '[') {
+      const closeBracket = normalized.indexOf(']', i + 1);
+      if (closeBracket !== -1) {
+        let body = normalized.slice(i + 1, closeBracket);
+        if (body.startsWith('!')) {
+          body = `^${body.slice(1)}`;
+        }
+        regexSrc += `[${body}]`;
+        i = closeBracket + 1;
+        continue;
+      }
+    }
+
+    regexSrc += escapeRegExp(ch);
+    i++;
+  }
+
+  regexSrc += '$';
+  return regexSrc;
+}
+
+function compileGlobMatcher(pattern: string, matchBasenameIfNoSlash: boolean): (relPath: string) => boolean {
+  const branches = expandBraces(pattern.trim()).filter(Boolean);
+  const regexes = branches.map((b) => new RegExp(globBranchToRegExpSource(b, matchBasenameIfNoSlash)));
+  return (relPath: string): boolean => {
+    const normalized = relPath.replace(/\\/g, '/');
+    return regexes.some((re) => re.test(normalized));
+  };
+}
+
+function collectCandidateFiles(targetCwd: string, targetPath: string): SearchFileItem[] {
+  const stat = fs.statSync(targetPath);
+  if (stat.isFile()) {
+    const relCwd = path.relative(targetCwd, targetPath).replace(/\\/g, '/') || path.basename(targetPath);
+    return [{
+      absPath: targetPath,
+      relPath: relCwd,
+      relFromSearchRoot: path.basename(targetPath),
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+    }];
+  }
+
+  if (!stat.isDirectory()) return [];
+
+  return walkFiles(targetPath).map((entry) => ({
+    ...entry,
+    relFromSearchRoot: entry.relPath,
+    relPath: path.relative(targetCwd, entry.absPath).replace(/\\/g, '/'),
+  }));
+}
+
+function sortFiles(files: SearchFileItem[], sortBy: SortBy): SearchFileItem[] {
+  const copy = [...files];
+  if (sortBy === 'mtime') {
+    copy.sort((a, b) => b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath));
+    return copy;
+  }
+  copy.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  return copy;
+}
+
+function computeLineStarts(text: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) {
+      starts.push(i + 1);
+    }
+  }
+  return starts;
+}
+
+function offsetToLineNumber(lineStarts: number[], offset: number): number {
+  let low = 0;
+  let high = lineStarts.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (lineStarts[mid]! <= offset) {
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return high + 1;
+}
+
+function findMatchingLinesInText(
+  text: string,
+  lines: string[],
+  type: 'text' | 'regex',
+  pattern: string,
+  caseSensitive: boolean,
+  multiline: boolean,
+): number[] {
+  if (multiline) {
+    const src = type === 'text' ? escapeRegExp(pattern) : pattern;
+    const flags = `${caseSensitive ? '' : 'i'}msg`;
+    const re = new RegExp(src, flags);
+    const lineStarts = computeLineStarts(text);
+    const matchedLines = new Set<number>();
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(text)) !== null) {
+      matchedLines.add(offsetToLineNumber(lineStarts, match.index));
+      if (match[0].length === 0) {
+        re.lastIndex++;
+      }
+    }
+    return [...matchedLines].sort((a, b) => a - b);
+  }
+
+  const matched: number[] = [];
+  if (type === 'text') {
+    const needle = caseSensitive ? pattern : pattern.toLowerCase();
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      const haystack = caseSensitive ? line : line.toLowerCase();
+      if (haystack.includes(needle)) {
+        matched.push(i + 1);
+      }
+    }
+    return matched;
+  }
+
+  const re = new RegExp(pattern, caseSensitive ? '' : 'i');
+  for (let i = 0; i < lines.length; i++) {
+    if (re.test(lines[i]!)) {
+      matched.push(i + 1);
+    }
+  }
+  return matched;
+}
+
+function formatMatchesWithContext(
+  relPath: string,
+  lines: string[],
+  matchedLineNums: number[],
+  contextLines: number,
+): string[] {
+  if (contextLines === 0) {
+    return matchedLineNums.map((ln) => `${relPath}:${ln}: ${truncateLine(lines[ln - 1] ?? '')}`);
+  }
+
+  const matchSet = new Set(matchedLineNums);
+  const ranges: Array<[number, number]> = [];
+  for (const ln of matchedLineNums) {
+    const start = Math.max(1, ln - contextLines);
+    const end = Math.min(lines.length, ln + contextLines);
+    const prev = ranges[ranges.length - 1];
+    if (prev && start <= prev[1] + 1) {
+      prev[1] = Math.max(prev[1], end);
+    } else {
+      ranges.push([start, end]);
+    }
+  }
+
+  const out: string[] = [];
+  for (let r = 0; r < ranges.length; r++) {
+    if (r > 0) out.push('--');
+    const [start, end] = ranges[r]!;
+    for (let ln = start; ln <= end; ln++) {
+      const sep = matchSet.has(ln) ? ':' : '-';
+      out.push(`${relPath}${sep}${ln}${sep} ${truncateLine(lines[ln - 1] ?? '')}`);
+    }
+  }
+  return out;
+}
+
+function runPureNodeTextSearch(
+  targetCwd: string,
+  targetPath: string,
+  query: SearchQueryInput,
+): { lines: string[]; totalMatched: number; error?: string } {
+  const type = query.type as 'text' | 'regex';
+  const caseSensitive = query.caseSensitive ?? true;
+  const multiline = query.multiline ?? false;
+  const outputMode = query.outputMode ?? 'content';
+  const contextLines = clampInt(query.contextLines, 0, 0, MAX_CONTEXT_LINES);
+  const maxResults = clampInt(query.maxResults, DEFAULT_MAX_RESULTS, 1, MAX_ALLOWED_RESULTS);
+  const sortBy = query.sortBy ?? 'path';
+
+  let files = collectCandidateFiles(targetCwd, targetPath);
+  if (query.glob) {
+    let globMatcher: (relPath: string) => boolean;
+    try {
+      globMatcher = compileGlobMatcher(query.glob, true);
+    } catch (err) {
+      return { lines: [], totalMatched: 0, error: (err as Error).message };
+    }
+    files = files.filter((f) => globMatcher(f.relFromSearchRoot));
+  }
+  files = sortFiles(files, sortBy);
+
+  const outputLines: string[] = [];
+  let totalCount = 0;
+
+  for (const file of files) {
+    if (totalCount >= maxResults) break;
+    if (file.size > MAX_SEARCH_FILE_BYTES) continue;
+
+    let buf: Buffer;
+    try {
+      buf = fs.readFileSync(file.absPath);
+    } catch {
+      continue;
+    }
+    if (isBinaryBuffer(buf)) continue;
+
+    const text = buf.toString('utf8');
+    const lines = text.split(/\r?\n/);
+    const matchedLineNums = findMatchingLinesInText(
+      text,
+      lines,
+      type,
+      query.pattern,
+      caseSensitive,
+      multiline,
+    );
+    if (matchedLineNums.length === 0) continue;
+
+    if (outputMode === 'files_with_matches') {
+      outputLines.push(file.relPath);
+      totalCount++;
+      continue;
+    }
+
+    if (outputMode === 'count') {
+      outputLines.push(`${file.relPath}:${matchedLineNums.length}`);
+      totalCount++;
+      continue;
+    }
+
+    const remaining = maxResults - totalCount;
+    const cappedMatches = matchedLineNums.slice(0, remaining);
+    const formatted = formatMatchesWithContext(file.relPath, lines, cappedMatches, contextLines);
+    outputLines.push(...formatted);
+    totalCount += cappedMatches.length;
+  }
+
+  return { lines: outputLines, totalMatched: totalCount };
+}
+
+async function tryRgSearch(
+  targetCwd: string,
+  targetRelPath: string,
+  query: SearchQueryInput,
+): Promise<{ usedRg: boolean; lines: string[] }> {
+  const multiline = query.multiline ?? false;
+  const sortBy = query.sortBy ?? 'path';
+  const contextLines = clampInt(query.contextLines, 0, 0, MAX_CONTEXT_LINES);
+  const outputMode = query.outputMode ?? 'content';
+  const maxResults = clampInt(query.maxResults, DEFAULT_MAX_RESULTS, 1, MAX_ALLOWED_RESULTS);
+  const caseSensitive = query.caseSensitive ?? true;
+
+  // Use pure-Node when mtime sort or multiline is requested so behavior stays identical.
+  if (multiline || sortBy === 'mtime') {
+    return { usedRg: false, lines: [] };
+  }
+
+  const hasRg = await checkRgAvailable(targetCwd);
+  if (!hasRg) {
+    return { usedRg: false, lines: [] };
+  }
+
+  const rgArgs = ['--no-heading', '--color', 'never'];
+  if (query.type === 'text') rgArgs.push('-F');
+  if (!caseSensitive) rgArgs.push('-i');
+  if (query.glob) rgArgs.push('-g', query.glob);
+
+  if (outputMode === 'files_with_matches') {
+    rgArgs.push('-l');
+  } else if (outputMode === 'count') {
+    rgArgs.push('-c');
+  } else {
+    rgArgs.push('-n', '-H');
+    if (contextLines > 0) {
+      rgArgs.push('-C', String(contextLines));
+    }
+  }
+
+  rgArgs.push('--', query.pattern, targetRelPath);
+
+  const res = await execArgs('rg', rgArgs, { cwd: targetCwd, timeoutMs: 10000 });
+  if (res.timedOut || res.exitCode === 2 || (res.exitCode !== 0 && res.exitCode !== 1)) {
+    return { usedRg: false, lines: [] };
+  }
+
+  const rawLines = res.stdout
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\\/g, '/').replace(/^\.\//, ''))
+    .filter((l) => l.length > 0);
+
+  if (outputMode === 'files_with_matches' || outputMode === 'count') {
+    return { usedRg: true, lines: rawLines.slice(0, maxResults) };
+  }
+
+  const capped: string[] = [];
+  let matchCount = 0;
+  for (const line of rawLines) {
+    const isMatchLine = /^[^:]+:\d+:/.test(line);
+    if (isMatchLine) {
+      if (matchCount >= maxResults) break;
+      matchCount++;
+    }
+    capped.push(truncateLine(line));
+  }
+  return { usedRg: true, lines: capped };
+}
+
+function runGlobSearch(
+  targetCwd: string,
+  targetPath: string,
+  query: SearchQueryInput,
+): string[] {
+  const maxResults = clampInt(query.maxResults, DEFAULT_MAX_RESULTS, 1, MAX_ALLOWED_RESULTS);
+  const sortBy = query.sortBy ?? 'path';
+  const matcher = compileGlobMatcher(query.pattern, false);
+
+  const files = sortFiles(collectCandidateFiles(targetCwd, targetPath), sortBy);
+  const matches: string[] = [];
+  for (const file of files) {
+    if (matcher(file.relFromSearchRoot)) {
+      matches.push(file.relPath);
+      if (matches.length >= maxResults) break;
+    }
+  }
+  return matches;
+}
+
+async function runGitSearch(
+  targetCwd: string,
+  targetPath: string,
+  query: SearchQueryInput,
+): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+  const validation = validateReadOnlyGitArgs(query.pattern);
+  if (!validation.ok || !validation.args) {
+    return { ok: false, error: validation.error ?? 'Invalid read-only git query' };
+  }
+
+  let gitCwd = targetCwd;
+  if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
+    gitCwd = targetPath;
+  }
+
+  const res = await execArgs('git', validation.args, { cwd: gitCwd, timeoutMs: 10000 });
+  if (res.timedOut) {
+    return { ok: false, error: `git ${validation.args[0]} timed out after 10000ms` };
+  }
+
+  const subcommand = validation.args[0] ?? '';
+  if (res.exitCode !== 0) {
+    // `git grep` returns exit code 1 when there are no matches.
+    if (subcommand === 'grep' && res.exitCode === 1 && res.stderr.trim().length === 0) {
+      return { ok: true, text: '(no matches)' };
+    }
+    const errText = res.stderr.trim() || `git exited with code ${res.exitCode}`;
+    return { ok: false, error: errText };
+  }
+
+  const out = res.stdout.trimEnd();
+  return { ok: true, text: out.length > 0 ? out : '(no output)' };
+}
+
+function validateQueryShape(raw: unknown, idx: number): { ok: true; query: SearchQueryInput } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: `Query #${idx + 1} must be an object` };
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const type = obj.type;
+  if (typeof type !== 'string' || !VALID_QUERY_TYPES.has(type as QueryType)) {
+    return { ok: false, error: `Query #${idx + 1} has invalid type "${String(type)}"; expected text|regex|glob|git` };
+  }
+
+  if (typeof obj.pattern !== 'string' || obj.pattern.trim().length === 0) {
+    return { ok: false, error: `Query #${idx + 1} must provide a non-empty string pattern` };
+  }
+
+  if (obj.path !== undefined && typeof obj.path !== 'string') {
+    return { ok: false, error: `Query #${idx + 1} path must be a string` };
+  }
+  if (obj.glob !== undefined && typeof obj.glob !== 'string') {
+    return { ok: false, error: `Query #${idx + 1} glob must be a string` };
+  }
+  if (obj.outputMode !== undefined && (typeof obj.outputMode !== 'string' || !VALID_OUTPUT_MODES.has(obj.outputMode as OutputMode))) {
+    return { ok: false, error: `Query #${idx + 1} has invalid outputMode "${String(obj.outputMode)}"` };
+  }
+  if (obj.sortBy !== undefined && (typeof obj.sortBy !== 'string' || !VALID_SORT_BY.has(obj.sortBy as SortBy))) {
+    return { ok: false, error: `Query #${idx + 1} has invalid sortBy "${String(obj.sortBy)}"` };
+  }
+
+  return {
+    ok: true,
+    query: {
+      type: type as QueryType,
+      pattern: obj.pattern,
+      path: obj.path as string | undefined,
+      glob: obj.glob as string | undefined,
+      caseSensitive: typeof obj.caseSensitive === 'boolean' ? obj.caseSensitive : undefined,
+      multiline: typeof obj.multiline === 'boolean' ? obj.multiline : undefined,
+      outputMode: obj.outputMode as OutputMode | undefined,
+      contextLines: typeof obj.contextLines === 'number' ? obj.contextLines : undefined,
+      maxResults: typeof obj.maxResults === 'number' ? obj.maxResults : undefined,
+      sortBy: obj.sortBy as SortBy | undefined,
+    },
+  };
+}
+
+export const batchSearchTool: McpToolDefinition = {
+  name: 'batch_search',
+  description:
+    'Run 1 to 20 parallel text, regex, glob, or read-only git queries inside the workspace in a single call.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      cwd: { type: 'string', description: 'Optional workspace-relative or workspace-contained directory' },
+      maxChars: { type: 'number', description: 'Optional character budget (200..32000, default 8000)' },
+      queries: {
+        type: 'array',
+        minItems: 1,
+        maxItems: MAX_QUERIES,
+        items: {
+          type: 'object',
+          properties: {
+            type: { type: 'string', enum: ['text', 'regex', 'glob', 'git'] },
+            pattern: { type: 'string' },
+            path: { type: 'string' },
+            glob: { type: 'string' },
+            caseSensitive: { type: 'boolean' },
+            multiline: { type: 'boolean' },
+            outputMode: { type: 'string', enum: ['content', 'files_with_matches', 'count'] },
+            contextLines: { type: 'number', minimum: 0, maximum: MAX_CONTEXT_LINES },
+            maxResults: { type: 'number', minimum: 1, maximum: MAX_ALLOWED_RESULTS },
+            sortBy: { type: 'string', enum: ['path', 'mtime'] },
+          },
+          required: ['type', 'pattern'],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['queries'],
+    additionalProperties: false,
+  },
+
+  async handler(args: Record<string, unknown>, defaultCwd: string): Promise<ToolCallResult> {
+    const requestedCwd = args.cwd === undefined ? '.' : args.cwd;
+    if (typeof requestedCwd !== 'string' || requestedCwd.trim().length === 0) {
+      return { content: [{ type: 'text', text: 'Invalid cwd: must be a non-empty string' }], isError: true };
+    }
+
+    const safeCwd = resolveSafePath(defaultCwd, requestedCwd);
+    if (!safeCwd.ok) {
+      return { content: [{ type: 'text', text: safeCwd.error }], isError: true };
+    }
+    const targetCwd = safeCwd.resolved;
+    if (!fs.existsSync(targetCwd) || !fs.statSync(targetCwd).isDirectory()) {
+      return { content: [{ type: 'text', text: `Workspace cwd is not a directory: ${requestedCwd}` }], isError: true };
+    }
+
+    if (!Array.isArray(args.queries) || args.queries.length < 1 || args.queries.length > MAX_QUERIES) {
+      return {
+        content: [{ type: 'text', text: `queries must be an array with 1..${MAX_QUERIES} items` }],
+        isError: true,
+      };
+    }
+
+    let hasFatalOrSafetyError = false;
+    const sections = await Promise.all(
+      args.queries.map(async (rawQuery, idx): Promise<string> => {
+        const parsed = validateQueryShape(rawQuery, idx);
+        if (!parsed.ok) {
+          hasFatalOrSafetyError = true;
+          return `## [${idx + 1}] error\n${parsed.error}`;
+        }
+
+        const q = parsed.query;
+        const header = `## [${idx + 1}] ${q.type}: ${q.pattern}`;
+        const rawPath = q.path ?? '.';
+        const safePath = resolveSafePath(targetCwd, rawPath);
+        if (!safePath.ok) {
+          hasFatalOrSafetyError = true;
+          return `${header}\n[error] ${safePath.error}`;
+        }
+
+        const targetPath = safePath.resolved;
+
+        if (q.type === 'git') {
+          const gitResult = await runGitSearch(targetCwd, targetPath, q);
+          if (!gitResult.ok) {
+            hasFatalOrSafetyError = true;
+            return `${header}\n[error] ${gitResult.error}`;
+          }
+          return `${header}\n${gitResult.text}`;
+        }
+
+        if (!fs.existsSync(targetPath)) {
+          return `${header}\n[error] Path does not exist: ${rawPath}`;
+        }
+
+        if (q.type === 'glob') {
+          try {
+            const matches = runGlobSearch(targetCwd, targetPath, q);
+            return `${header}\n${matches.length > 0 ? matches.join('\n') : '(no matches)'}`;
+          } catch (err) {
+            hasFatalOrSafetyError = true;
+            return `${header}\n[error] ${(err as Error).message}`;
+          }
+        }
+
+        if (q.type === 'regex') {
+          try {
+            new RegExp(q.pattern, (q.caseSensitive ?? true) ? '' : 'i');
+          } catch (err) {
+            hasFatalOrSafetyError = true;
+            return `${header}\n[error] Invalid regex: ${(err as Error).message}`;
+          }
+        }
+
+        const rgAttempt = await tryRgSearch(targetCwd, safePath.relative, q);
+        if (rgAttempt.usedRg) {
+          return `${header}\n${rgAttempt.lines.length > 0 ? rgAttempt.lines.join('\n') : '(no matches)'}`;
+        }
+
+        const fallback = runPureNodeTextSearch(targetCwd, targetPath, q);
+        if (fallback.error) {
+          hasFatalOrSafetyError = true;
+          return `${header}\n[error] ${fallback.error}`;
+        }
+        return `${header}\n${fallback.lines.length > 0 ? fallback.lines.join('\n') : '(no matches)'}`;
+      }),
+    );
+
+    const maxChars = clampMaxChars(typeof args.maxChars === 'number' ? args.maxChars : undefined);
+    const capped = capOutput(sections.join('\n\n'), maxChars);
+    return {
+      content: [{ type: 'text', text: capped.text }],
+      ...(hasFatalOrSafetyError ? { isError: true } : {}),
+    };
+  },
+};
