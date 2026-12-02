@@ -21,7 +21,7 @@ function getFixtureFiles(): Record<string, string> {
         version: '0.1.0',
         type: 'module',
         scripts: {
-          test: 'tsc && node --test tests',
+          test: 'tsc && node --test tests/handlers.test.mjs tests/paginate.test.mjs tests/config.test.mjs',
           lint: 'node scripts/lint.mjs',
           typecheck: 'tsc --noEmit',
           verify: 'npm run typecheck && npm run lint && npm test',

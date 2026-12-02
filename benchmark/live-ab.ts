@@ -177,7 +177,12 @@ function checkTestsAndTypecheck(repoDir: string, env: NodeJS.ProcessEnv): TaskVa
       return { passed: false, reason: 'tsc failed' };
     }
   }
-  const testRes = runRepoCommand(process.execPath, ['--test', 'tests'], repoDir, env);
+  const testFiles = fs
+    .readdirSync(path.join(repoDir, 'tests'))
+    .filter((name) => name.endsWith('.test.mjs'))
+    .sort()
+    .map((name) => `tests/${name}`);
+  const testRes = runRepoCommand(process.execPath, ['--test', ...testFiles], repoDir, env);
   if (!testRes.ok) {
     return { passed: false, reason: 'node --test failed' };
   }
