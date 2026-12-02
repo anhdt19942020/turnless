@@ -26,8 +26,10 @@ export interface BurstBreakdown {
   coldStartBursts: number;
 }
 
+export type OfflineHost = 'claude' | 'omp' | 'codex' | 'antigravity';
+
 export interface SessionAnalysis {
-  host: 'claude' | 'omp';
+  host: OfflineHost;
   totalToolCalls: number;
   batchableCalls: number;
   projectedTurnlessCalls: number;
@@ -66,6 +68,8 @@ export interface OfflineBenchmarkReport {
   hosts: {
     claude: HostAnalysisSummary;
     omp: HostAnalysisSummary;
+    codex: HostAnalysisSummary;
+    antigravity: HostAnalysisSummary;
   };
   combined: HostAnalysisSummary;
 }
@@ -207,13 +211,13 @@ function isBroadGlobPattern(pattern: string): boolean {
 function classifyToolInvocation(raw: RawToolInvocation, index: number): ParsedToolCall {
   const normalized = raw.name.trim().toLowerCase();
 
-  if (normalized === 'grep') {
+  if (normalized === 'grep' || normalized === 'grep_search' || normalized === 'find_by_name' || normalized === 'list_dir') {
     return {
       index,
       turnIndex: raw.turnIndex,
       kind: 'search',
-      orientationCandidate: false,
-      strongOrientation: false,
+      orientationCandidate: normalized === 'list_dir',
+      strongOrientation: normalized === 'list_dir',
     };
   }
 
@@ -228,8 +232,8 @@ function classifyToolInvocation(raw: RawToolInvocation, index: number): ParsedTo
     };
   }
 
-  if (normalized === 'read') {
-    const filePath = extractStringArg(raw.input, ['file_path', 'path']);
+  if (normalized === 'read' || normalized === 'read_file' || normalized === 'view_file') {
+    const filePath = extractStringArg(raw.input, ['file_path', 'path', 'Path', 'AbsolutePath']);
     const manifest = isManifestPath(filePath);
     return {
       index,
@@ -240,7 +244,16 @@ function classifyToolInvocation(raw: RawToolInvocation, index: number): ParsedTo
     };
   }
 
-  if (normalized === 'edit' || normalized === 'multiedit' || normalized === 'write') {
+  if (
+    normalized === 'edit'
+    || normalized === 'multiedit'
+    || normalized === 'write'
+    || normalized === 'edit_file'
+    || normalized === 'write_file'
+    || normalized === 'replace_file_content'
+    || normalized === 'multi_replace_file_content'
+    || normalized === 'apply_patch'
+  ) {
     return {
       index,
       turnIndex: raw.turnIndex,
@@ -250,8 +263,15 @@ function classifyToolInvocation(raw: RawToolInvocation, index: number): ParsedTo
     };
   }
 
-  if (normalized === 'bash') {
-    const cmd = extractStringArg(raw.input, ['command', 'cmd']);
+  if (
+    normalized === 'bash'
+    || normalized === 'exec'
+    || normalized === 'exec_command'
+    || normalized === 'shell'
+    || normalized === 'shell_command'
+    || normalized === 'run_command'
+  ) {
+    const cmd = extractStringArg(raw.input, ['command', 'cmd', 'CommandLine']);
     const orientationBash = isOrientationBashCommand(cmd);
     if (isVerificationCommand(cmd)) {
       return {
@@ -324,7 +344,7 @@ function countDistinctTurns(calls: readonly ParsedToolCall[]): number {
 }
 
 function analyzeParsedCalls(
-  host: 'claude' | 'omp',
+  host: OfflineHost,
   calls: readonly ParsedToolCall[],
   oversizedOutputs: number,
   oversizedExcessChars: number,
@@ -383,7 +403,7 @@ function analyzeParsedCalls(
     }
   }
 
-  // 2. Edit + verify sequences -> collapsed into 1 apply_edits(verify) call.
+  // 2. Edit + verify sequences -> collapsed into 1 batch_edit(verify) call.
   let idx = 0;
   while (idx < totalToolCalls) {
     const current = calls[idx]!;
@@ -664,6 +684,130 @@ export function analyzeOmpLines(lines: readonly string[]): SessionAnalysis {
   return analyzeParsedCalls('omp', parsedCalls, oversizedOutputs, oversizedExcessChars);
 }
 
+function parseLooseToolInput(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Custom tool calls like Codex `exec` may pass raw command text instead of JSON.
+    }
+    return { command: trimmed };
+  }
+  return {};
+}
+
+/**
+ * Pure parser and burst analyzer for Codex rollout JSONL transcript lines.
+ */
+export function analyzeCodexLines(lines: readonly string[]): SessionAnalysis {
+  const rawInvocations: RawToolInvocation[] = [];
+  let turnIndex = 0;
+  let inToolBatch = false;
+  let oversizedOutputs = 0;
+  let oversizedExcessChars = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    let entry: Record<string, unknown>;
+    try {
+      entry = asRecord(JSON.parse(trimmed));
+    } catch {
+      continue;
+    }
+
+    const payload = asRecord(entry.payload);
+    if (entry.type === 'event_msg') {
+      if (payload.type === 'task_started' || payload.type === 'agent_message') {
+        inToolBatch = false;
+      }
+      continue;
+    }
+
+    if (entry.type !== 'response_item') continue;
+
+    if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
+      const name = typeof payload.name === 'string' ? payload.name : '';
+      if (!name) continue;
+      if (!inToolBatch) {
+        turnIndex += 1;
+        inToolBatch = true;
+      }
+      const input = parseLooseToolInput(payload.arguments ?? payload.input);
+      rawInvocations.push({ turnIndex, name, input });
+      continue;
+    }
+
+    if (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') {
+      inToolBatch = false;
+      const len = measureContentCharLength(payload.output);
+      if (len > OVERSIZED_OUTPUT_CHARS) {
+        oversizedOutputs += 1;
+        oversizedExcessChars += len - OVERSIZED_OUTPUT_CHARS;
+      }
+    }
+  }
+
+  const parsedCalls = rawInvocations.map((inv, index) => classifyToolInvocation(inv, index));
+  return analyzeParsedCalls('codex', parsedCalls, oversizedOutputs, oversizedExcessChars);
+}
+
+/**
+ * Pure parser and burst analyzer for Antigravity transcript.jsonl lines.
+ */
+export function analyzeAntigravityLines(lines: readonly string[]): SessionAnalysis {
+  const rawInvocations: RawToolInvocation[] = [];
+  let turnIndex = -1;
+  let oversizedOutputs = 0;
+  let oversizedExcessChars = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    let entry: Record<string, unknown>;
+    try {
+      entry = asRecord(JSON.parse(trimmed));
+    } catch {
+      continue;
+    }
+
+    if (entry.type === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) {
+      turnIndex += 1;
+      for (const tc of entry.tool_calls) {
+        const rec = asRecord(tc);
+        const name = typeof rec.name === 'string' ? rec.name : '';
+        if (!name) continue;
+        const input = parseLooseToolInput(rec.args ?? rec.arguments ?? rec.input);
+        rawInvocations.push({ turnIndex, name, input });
+      }
+      continue;
+    }
+
+    if (entry.type === 'GENERIC' || entry.type === 'TOOL_RESPONSE') {
+      const source = typeof entry.source === 'string' ? entry.source.toUpperCase() : '';
+      if (source === 'MODEL' || source === 'USER') continue;
+      const len = measureContentCharLength(entry.content);
+      if (len > OVERSIZED_OUTPUT_CHARS) {
+        oversizedOutputs += 1;
+        oversizedExcessChars += len - OVERSIZED_OUTPUT_CHARS;
+      }
+    }
+  }
+
+  const parsedCalls = rawInvocations.map((inv, index) => classifyToolInvocation(inv, index));
+  return analyzeParsedCalls('antigravity', parsedCalls, oversizedOutputs, oversizedExcessChars);
+}
+
 export function aggregateHostAnalyses(sessions: readonly SessionAnalysis[]): HostAnalysisSummary {
   const breakdown: BurstBreakdown = {
     searchBursts: 0,
@@ -714,6 +858,8 @@ export function aggregateHostAnalyses(sessions: readonly SessionAnalysis[]): Hos
 export function buildOfflineReport(
   claudeSessions: readonly SessionAnalysis[],
   ompSessions: readonly SessionAnalysis[],
+  codexSessions: readonly SessionAnalysis[] = [],
+  antigravitySessions: readonly SessionAnalysis[] = [],
 ): OfflineBenchmarkReport {
   return {
     schemaVersion: 1,
@@ -729,8 +875,15 @@ export function buildOfflineReport(
     hosts: {
       claude: aggregateHostAnalyses(claudeSessions),
       omp: aggregateHostAnalyses(ompSessions),
+      codex: aggregateHostAnalyses(codexSessions),
+      antigravity: aggregateHostAnalyses(antigravitySessions),
     },
-    combined: aggregateHostAnalyses([...claudeSessions, ...ompSessions]),
+    combined: aggregateHostAnalyses([
+      ...claudeSessions,
+      ...ompSessions,
+      ...codexSessions,
+      ...antigravitySessions,
+    ]),
   };
 }
 
@@ -887,29 +1040,41 @@ export function runOfflineCli(argv: readonly string[] = process.argv.slice(2)): 
   const home = os.homedir();
   const claudeDir = path.join(home, '.claude', 'projects');
   const ompDir = path.join(home, '.omp', 'agent', 'sessions');
+  const codexDir = path.join(home, '.codex', 'sessions');
+  const agyDir = path.join(home, '.gemini', 'antigravity-cli', 'brain');
 
-  const claudeFiles = collectTranscriptFiles(claudeDir, { excludeSubagents: !opts.includeSubagents });
-  const ompFiles = collectTranscriptFiles(ompDir, { excludeSubagents: !opts.includeSubagents });
-
-  const claudeSessions: SessionAnalysis[] = [];
-  for (const file of claudeFiles) {
-    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
-    const analysis = analyzeClaudeLines(lines);
-    if (analysis.totalToolCalls >= opts.minCalls) {
-      claudeSessions.push(analysis);
+  const analyzeFiles = (
+    files: readonly string[],
+    analyzer: (lines: readonly string[]) => SessionAnalysis,
+  ): SessionAnalysis[] => {
+    const out: SessionAnalysis[] = [];
+    for (const file of files) {
+      const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+      const analysis = analyzer(lines);
+      if (analysis.totalToolCalls >= opts.minCalls) {
+        out.push(analysis);
+      }
     }
-  }
+    return out;
+  };
 
-  const ompSessions: SessionAnalysis[] = [];
-  for (const file of ompFiles) {
-    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
-    const analysis = analyzeOmpLines(lines);
-    if (analysis.totalToolCalls >= opts.minCalls) {
-      ompSessions.push(analysis);
-    }
-  }
+  const claudeSessions = analyzeFiles(
+    collectTranscriptFiles(claudeDir, { excludeSubagents: !opts.includeSubagents }),
+    analyzeClaudeLines,
+  );
+  const ompSessions = analyzeFiles(
+    collectTranscriptFiles(ompDir, { excludeSubagents: !opts.includeSubagents }),
+    analyzeOmpLines,
+  );
+  const codexSessions = analyzeFiles(
+    collectTranscriptFiles(codexDir, { excludeSubagents: !opts.includeSubagents }),
+    analyzeCodexLines,
+  );
+  const agyFiles = collectTranscriptFiles(agyDir, { excludeSubagents: !opts.includeSubagents })
+    .filter((f) => path.basename(f) === 'transcript.jsonl');
+  const agySessions = analyzeFiles(agyFiles, analyzeAntigravityLines);
 
-  const report = buildOfflineReport(claudeSessions, ompSessions);
+  const report = buildOfflineReport(claudeSessions, ompSessions, codexSessions, agySessions);
   const jsonText = `${JSON.stringify(report, null, 2)}\n`;
   assertSanitizedReport(jsonText);
 

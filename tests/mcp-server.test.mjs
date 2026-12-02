@@ -11,6 +11,7 @@ const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 
 let bundleDir = '';
 let TurnlessMcpServer;
+let createTurnlessServer;
 let applyEditsTool;
 let runChecksTool;
 let stdioServerPath = '';
@@ -20,6 +21,7 @@ before(async () => {
   await esbuild.build({
     entryPoints: [
       path.join(ROOT_DIR, 'src/mcp/server.ts'),
+      path.join(ROOT_DIR, 'src/server-entry.ts'),
       path.join(ROOT_DIR, 'src/tools/apply-edits.ts'),
       path.join(ROOT_DIR, 'src/tools/run-checks.ts'),
     ],
@@ -34,10 +36,12 @@ before(async () => {
   });
 
   const serverMod = await import(pathToFileURL(path.join(bundleDir, 'mcp/server.mjs')).href);
+  const entryMod = await import(pathToFileURL(path.join(bundleDir, 'server-entry.mjs')).href);
   const applyMod = await import(pathToFileURL(path.join(bundleDir, 'tools/apply-edits.mjs')).href);
   const checksMod = await import(pathToFileURL(path.join(bundleDir, 'tools/run-checks.mjs')).href);
 
   TurnlessMcpServer = serverMod.TurnlessMcpServer;
+  createTurnlessServer = entryMod.createTurnlessServer;
   applyEditsTool = applyMod.applyEditsTool;
   runChecksTool = checksMod.runChecksTool;
 
@@ -146,14 +150,14 @@ describe('TurnlessMcpServer handleMessage', () => {
         method: 'tools/list',
       });
       const names = listRes[0].result.tools.map((t) => t.name);
-      assert.deepEqual(names, ['apply_edits', 'run_checks']);
+      assert.deepEqual(names, ['batch_edit', 'batch_check']);
 
       const callRes = await captureHandleMessage(server, {
         jsonrpc: '2.0',
         id: 11,
         method: 'tools/call',
         params: {
-          name: 'apply_edits',
+          name: 'batch_edit',
           arguments: {
             edits: [{ path: 'hello.txt', create: 'world\n' }],
           },
@@ -179,6 +183,50 @@ describe('TurnlessMcpServer handleMessage', () => {
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
     }
+  });
+
+  it('registers all 5 batch_* tools with bounded tools/list schema and optional snapshot instructions', async () => {
+    const defaultServer = createTurnlessServer(ROOT_DIR);
+    const defaultInit = await captureHandleMessage(defaultServer, {
+      jsonrpc: '2.0',
+      id: 20,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26' },
+    });
+    assert.equal(defaultInit[0].result.serverInfo.version, '0.2.0');
+    assert.equal(defaultInit[0].result.instructions, undefined);
+
+    const listRes = await captureHandleMessage(defaultServer, {
+      jsonrpc: '2.0',
+      id: 21,
+      method: 'tools/list',
+    });
+    const tools = listRes[0].result.tools;
+    assert.deepEqual(
+      tools.map((t) => t.name),
+      ['batch_search', 'batch_outline', 'batch_read', 'batch_edit', 'batch_check'],
+    );
+    const payloadStr = JSON.stringify({ tools });
+    const bytes = Buffer.byteLength(payloadStr, 'utf8');
+    assert.ok(bytes > 500 && bytes < 8000, `Unexpected tools/list schema size: ${bytes} bytes`);
+
+    const instrServer = createTurnlessServer(ROOT_DIR, { snapshotInstructions: true });
+    const instrInit = await captureHandleMessage(instrServer, {
+      jsonrpc: '2.0',
+      id: 22,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26' },
+    });
+    assert.match(instrInit[0].result.instructions, /turnless workspace snapshot/);
+    const tipLine = instrInit[0].result.instructions
+      .split(/\r?\n/)
+      .find((line) => line.startsWith('Tip:')) ?? '';
+    assert.match(tipLine, /batch_search/);
+    assert.match(tipLine, /batch_outline/);
+    assert.match(tipLine, /batch_read/);
+    assert.match(tipLine, /batch_edit/);
+    assert.match(tipLine, /batch_check/);
+    assert.doesNotMatch(tipLine, /\b(outline|read_ranges|apply_edits|run_checks)\b/);
   });
 });
 
@@ -216,7 +264,7 @@ describe('TurnlessMcpServer stdio process', () => {
           id: 4,
           method: 'tools/call',
           params: {
-            name: 'run_checks',
+            name: 'batch_check',
             arguments: {
               commands: [{ name: 'ok', command: 'node -e "console.log(123)"' }],
             },

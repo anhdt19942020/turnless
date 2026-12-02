@@ -95,16 +95,59 @@ export interface ParsedClaudeJson {
   cacheReadInputTokens: number;
 }
 
-const TURN_ROUTING_INSTRUCTIONS = [
+export const TURN_ROUTING_INSTRUCTIONS = [
   'Turnless MCP routing rules:',
   '1. Prefer turnless MCP tools over multiple serial Read/Grep/Glob/Bash calls:',
-  '   - batch_search: combine 2+ text/regex/glob/read-only git queries into 1 call.',
-  '   - outline: inspect file symbols and line ranges before reading.',
-  '   - read_ranges: read targeted line ranges across multiple files in 1 call.',
-  '   - apply_edits: apply atomic multi-file edits with optional inline verify command.',
-  '   - run_checks: run concurrent verification commands (typecheck, lint, test) in 1 call.',
+  '   - batch_search: combine 2+ text/regex/glob/fuzzy/read-only git queries into 1 call.',
+  '   - batch_outline: inspect file symbols and line ranges before reading.',
+  '   - batch_read: read targeted line ranges or named symbols across multiple files in 1 call.',
+  '   - batch_edit: apply atomic multi-file edits with optional inline verify command.',
+  '   - batch_check: run concurrent verification commands (typecheck, lint, test) in 1 call.',
   '2. Start directly from the workspace snapshot below instead of running exploratory ls/git status first.',
 ].join('\n');
+
+export type LiveBenchmarkHost = 'claude' | 'codex';
+
+export function buildLiveArmCommand(options: {
+  host: LiveBenchmarkHost;
+  prompt: string;
+  mcpConfigPath: string;
+  systemPrompt?: string;
+}): { bin: string; args: string[] } {
+  if (options.host === 'codex') {
+    const combinedPrompt = options.systemPrompt
+      ? `${options.systemPrompt}\n\nTask:\n${options.prompt}`
+      : options.prompt;
+    return {
+      bin: 'codex',
+      args: [
+        'exec',
+        '-s',
+        'workspace-write',
+        '--ephemeral',
+        '--json',
+        '--skip-git-repo-check',
+        combinedPrompt,
+      ],
+    };
+  }
+  const args = [
+    '-p',
+    options.prompt,
+    '--output-format',
+    'json',
+    '--no-session-persistence',
+    '--permission-mode',
+    'bypassPermissions',
+    '--strict-mcp-config',
+    '--mcp-config',
+    options.mcpConfigPath,
+  ];
+  if (options.systemPrompt) {
+    args.push('--append-system-prompt', options.systemPrompt);
+  }
+  return { bin: 'claude', args };
+}
 
 function roundOneDecimal(value: number): number {
   return Math.round(value * 10) / 10;
@@ -449,14 +492,101 @@ export function parseClaudeJsonOutput(stdout: string): ParsedClaudeJson {
   };
 }
 
-function runClaudePrompt(
+export function parseCodexJsonlOutput(stdout: string): ParsedClaudeJson {
+  const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    return {
+      resultText: '',
+      isError: true,
+      numTurns: 0,
+      durationMs: 0,
+      totalCostUsd: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadInputTokens: 0,
+    };
+  }
+
+  let resultText = '';
+  let isError = false;
+  let numTurns = 0;
+  let durationMs = 0;
+  let totalCostUsd = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadInputTokens = 0;
+
+  for (const line of lines) {
+    let event: Record<string, unknown>;
+    try {
+      event = asRecord(JSON.parse(line));
+    } catch {
+      return {
+        resultText: '',
+        isError: true,
+        numTurns: 0,
+        durationMs: 0,
+        totalCostUsd: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadInputTokens: 0,
+      };
+    }
+
+    const eventType = typeof event.type === 'string' ? event.type : '';
+    if (eventType === 'turn.failed' || eventType === 'error') {
+      isError = true;
+      continue;
+    }
+
+    if (eventType === 'item.completed') {
+      const item = asRecord(event.item);
+      if (item.type === 'agent_message' && typeof item.text === 'string' && item.text.trim().length > 0) {
+        resultText = item.text;
+      }
+      continue;
+    }
+
+    if (eventType === 'turn.completed') {
+      numTurns += 1;
+      const usage = asRecord(event.usage);
+      inputTokens += asNumber(usage.input_tokens);
+      outputTokens += asNumber(usage.output_tokens);
+      cacheReadInputTokens += asNumber(usage.cached_input_tokens ?? usage.cache_read_input_tokens);
+      durationMs += asNumber(event.duration_ms);
+      totalCostUsd += asNumber(event.total_cost_usd);
+    }
+  }
+
+  if (numTurns === 0 && !resultText) {
+    isError = true;
+  }
+
+  return {
+    resultText,
+    isError,
+    numTurns,
+    durationMs,
+    totalCostUsd,
+    inputTokens,
+    outputTokens,
+    cacheReadInputTokens,
+  };
+}
+
+export function parseHostJsonOutput(host: LiveBenchmarkHost, stdout: string): ParsedClaudeJson {
+  return host === 'codex' ? parseCodexJsonlOutput(stdout) : parseClaudeJsonOutput(stdout);
+}
+
+function runHostPrompt(
+  bin: string,
   args: readonly string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise((resolve) => {
-    const child = spawn('claude', [...args], {
+    const child = spawn(bin, [...args], {
       cwd,
       env,
       windowsHide: true,
@@ -517,7 +647,33 @@ function buildToolEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+export function prepareIsolatedCodexHome(options: {
+  sourceCodexHome?: string;
+  targetCodexHome: string;
+  serverEntryPath?: string;
+}): void {
+  fs.mkdirSync(options.targetCodexHome, { recursive: true });
+  const sourceDir = options.sourceCodexHome?.trim()
+    ? options.sourceCodexHome.trim()
+    : path.join(os.homedir(), '.codex');
+  const sourceAuth = path.join(sourceDir, 'auth.json');
+  if (fs.existsSync(sourceAuth)) {
+    const destAuth = path.join(options.targetCodexHome, 'auth.json');
+    fs.copyFileSync(sourceAuth, destAuth);
+    try {
+      fs.chmodSync(destAuth, 0o600);
+    } catch {
+      // Ignore chmod limitations on filesystems without POSIX mode bits
+    }
+  }
+  if (options.serverEntryPath) {
+    const toml = `[mcp_servers.turnless]\ncommand = "node"\nargs = [${JSON.stringify(options.serverEntryPath)}]\n`;
+    fs.writeFileSync(path.join(options.targetCodexHome, 'config.toml'), toml, 'utf8');
+  }
+}
+
 async function runSingleArm(options: {
+  host: LiveBenchmarkHost;
   arm: 'control' | 'turnless';
   task: LiveTaskSpec;
   serverEntryPath: string;
@@ -546,32 +702,36 @@ async function runSingleArm(options: {
 
     fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpPayload), 'utf8');
 
-    const args = [
-      '-p',
-      options.task.prompt,
-      '--output-format',
-      'json',
-      '--no-session-persistence',
-      '--permission-mode',
-      'bypassPermissions',
-      '--strict-mcp-config',
-      '--mcp-config',
-      mcpConfigPath,
-    ];
-
-    if (options.arm === 'turnless') {
-      const snapshot = buildWorkspaceSnapshot(repoDir);
-      args.push('--append-system-prompt', `${TURN_ROUTING_INSTRUCTIONS}\n\n${snapshot}`);
+    const armEnv = { ...options.toolEnv };
+    if (options.host === 'codex') {
+      const codexHome = path.join(tempRoot, 'codex-home');
+      prepareIsolatedCodexHome({
+        sourceCodexHome: options.toolEnv.CODEX_HOME,
+        targetCodexHome: codexHome,
+        serverEntryPath: options.arm === 'turnless' ? options.serverEntryPath : undefined,
+      });
+      armEnv.CODEX_HOME = codexHome;
     }
 
+    const systemPrompt = options.arm === 'turnless'
+      ? `${TURN_ROUTING_INSTRUCTIONS}\n\n${buildWorkspaceSnapshot(repoDir)}`
+      : undefined;
+
+    const cmdSpec = buildLiveArmCommand({
+      host: options.host,
+      prompt: options.task.prompt,
+      mcpConfigPath,
+      systemPrompt,
+    });
+
     const startedAt = Date.now();
-    const res = await runClaudePrompt(args, repoDir, options.toolEnv, options.timeoutMs);
+    const res = await runHostPrompt(cmdSpec.bin, cmdSpec.args, repoDir, armEnv, options.timeoutMs);
     const wallMs = Date.now() - startedAt;
-    const parsed = parseClaudeJsonOutput(res.stdout);
+    const parsed = parseHostJsonOutput(options.host, res.stdout);
     const validation =
       res.exitCode === 0 && !parsed.isError
         ? options.task.validate(repoDir, parsed.resultText, options.toolEnv)
-        : { passed: false, reason: 'claude invocation failed' };
+        : { passed: false, reason: `${options.host} invocation failed` };
 
     return {
       passed: validation.passed,
@@ -592,10 +752,12 @@ async function runSingleArm(options: {
 }
 
 export async function runLiveAb(options: {
+  host?: LiveBenchmarkHost;
   taskFilter?: readonly string[];
   serverEntryPath?: string;
   timeoutMs?: number;
 } = {}): Promise<LiveAbReport> {
+  const host: LiveBenchmarkHost = options.host ?? 'claude';
   const serverEntryPath = path.resolve(options.serverEntryPath ?? resolveDefaultServerEntry());
   if (!fs.existsSync(serverEntryPath)) {
     throw new Error('Built server entrypoint missing; run npm run build before live-ab');
@@ -610,6 +772,7 @@ export async function runLiveAb(options: {
   const pairedResults: PairedTaskResult[] = [];
   for (const task of tasks) {
     const control = await runSingleArm({
+      host,
       arm: 'control',
       task,
       serverEntryPath,
@@ -617,6 +780,7 @@ export async function runLiveAb(options: {
       toolEnv,
     });
     const turnless = await runSingleArm({
+      host,
       arm: 'turnless',
       task,
       serverEntryPath,
@@ -692,12 +856,14 @@ export async function runLiveAb(options: {
 }
 
 function parseCliArgs(argv: readonly string[]): {
+  host: LiveBenchmarkHost;
   outPath?: string;
   tasks?: string[];
   timeoutMs?: number;
   serverEntryPath?: string;
   dryRun: boolean;
 } {
+  let host: LiveBenchmarkHost = 'claude';
   let outPath: string | undefined;
   let tasks: string[] | undefined;
   let timeoutMs: number | undefined;
@@ -706,6 +872,15 @@ function parseCliArgs(argv: readonly string[]): {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
+    if (arg === '--host' && argv[i + 1]) {
+      const rawHost = argv[i + 1]!;
+      if (rawHost !== 'claude' && rawHost !== 'codex') {
+        throw new Error(`Invalid --host (${rawHost}); expected claude | codex`);
+      }
+      host = rawHost;
+      i += 1;
+      continue;
+    }
     if (arg === '--out' && argv[i + 1]) {
       outPath = argv[i + 1]!;
       i += 1;
@@ -734,7 +909,7 @@ function parseCliArgs(argv: readonly string[]): {
     }
   }
 
-  return { outPath, tasks, timeoutMs, serverEntryPath, dryRun };
+  return { host, outPath, tasks, timeoutMs, serverEntryPath, dryRun };
 }
 
 export async function runLiveAbCli(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
@@ -743,6 +918,7 @@ export async function runLiveAbCli(argv: readonly string[] = process.argv.slice(
     const dryPayload = {
       schemaVersion: 1,
       mode: 'dry-run',
+      host: opts.host,
       taskIds: [...BENCHMARK_TASK_IDS],
     };
     const text = `${JSON.stringify(dryPayload, null, 2)}\n`;
@@ -752,6 +928,7 @@ export async function runLiveAbCli(argv: readonly string[] = process.argv.slice(
   }
 
   const report = await runLiveAb({
+    host: opts.host,
     taskFilter: opts.tasks,
     serverEntryPath: opts.serverEntryPath,
     timeoutMs: opts.timeoutMs,

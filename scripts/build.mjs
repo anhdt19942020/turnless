@@ -36,6 +36,18 @@ const targets = [
     outfile: path.join(distDir, 'cursor-session-start.mjs'),
   },
   {
+    entryPoints: [path.join(rootDir, 'src/hooks/antigravity-session-start.ts')],
+    outfile: path.join(distDir, 'antigravity-session-start.mjs'),
+  },
+  {
+    entryPoints: [path.join(rootDir, 'src/hooks/codex-session-start.ts')],
+    outfile: path.join(distDir, 'codex-session-start.mjs'),
+  },
+  {
+    entryPoints: [path.join(rootDir, 'src/hooks/gemini-session-start.ts')],
+    outfile: path.join(distDir, 'gemini-session-start.mjs'),
+  },
+  {
     entryPoints: [path.join(rootDir, 'src/snapshot/snapshot.ts')],
     outfile: path.join(distDir, 'snapshot-lib.mjs'),
   },

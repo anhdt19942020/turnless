@@ -24,9 +24,13 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
+export interface TurnlessMcpServerOptions {
+  instructionsProvider?: () => string | undefined;
+}
+
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
-const SERVER_VERSION = '0.1.0';
+const SERVER_VERSION = '0.2.0';
 
 function writeResponse(payload: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
@@ -46,9 +50,11 @@ function writeError(id: string | number | null, code: number, message: string): 
 export class TurnlessMcpServer {
   private readonly tools = new Map<string, McpToolDefinition>();
   private readonly defaultCwd: string;
+  private readonly instructionsProvider?: () => string | undefined;
 
-  constructor(defaultCwd = process.cwd()) {
+  constructor(defaultCwd = process.cwd(), opts: TurnlessMcpServerOptions = {}) {
     this.defaultCwd = defaultCwd;
+    this.instructionsProvider = opts.instructionsProvider;
   }
 
   registerTool(tool: McpToolDefinition): void {
@@ -81,6 +87,17 @@ export class TurnlessMcpServer {
     if (msg.method === 'initialize') {
       const requested = typeof msg.params?.protocolVersion === 'string' ? msg.params.protocolVersion : '';
       const negotiated = SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
+      let instructions: string | undefined;
+      if (this.instructionsProvider) {
+        try {
+          const raw = this.instructionsProvider();
+          if (typeof raw === 'string' && raw.trim().length > 0) {
+            instructions = raw;
+          }
+        } catch {
+          // Fail-open: never block MCP initialize on optional snapshot instructions.
+        }
+      }
       writeResponse({
         jsonrpc: '2.0',
         id,
@@ -88,6 +105,7 @@ export class TurnlessMcpServer {
           protocolVersion: negotiated,
           capabilities: { tools: {} },
           serverInfo: { name: 'turnless', version: SERVER_VERSION },
+          ...(instructions ? { instructions } : {}),
         },
       });
       return;

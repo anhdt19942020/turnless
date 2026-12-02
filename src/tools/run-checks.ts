@@ -1,8 +1,6 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { capOutput } from '../core/budget.js';
 import { execCommand, type ExecResult } from '../core/process.js';
-import { checkCommandSafety, resolveSafePath } from '../core/safety.js';
+import { checkCommandSafety, resolveRootCwd, resolveSafePath } from '../core/safety.js';
 import type { McpToolDefinition, ToolCallResult } from '../mcp/server.js';
 
 interface CommandEntryInput {
@@ -33,26 +31,6 @@ function errorResult(message: string): ToolCallResult {
     content: [{ type: 'text', text: message }],
     isError: true,
   };
-}
-
-function resolveRootCwd(rawCwd: unknown, defaultCwd: string): { ok: true; cwd: string } | { ok: false; error: string } {
-  if (rawCwd === undefined) {
-    const check = resolveSafePath(defaultCwd, '.');
-    if (!check.ok) return { ok: false, error: check.error };
-    if (!fs.existsSync(check.resolved) || !fs.statSync(check.resolved).isDirectory()) {
-      return { ok: false, error: `Workspace cwd is not a directory: ${defaultCwd}` };
-    }
-    return { ok: true, cwd: check.resolved };
-  }
-  if (typeof rawCwd !== 'string' || rawCwd.trim().length === 0) {
-    return { ok: false, error: 'cwd must be a non-empty string' };
-  }
-  const check = resolveSafePath(defaultCwd, rawCwd);
-  if (!check.ok) return { ok: false, error: check.error };
-  if (!fs.existsSync(check.resolved) || !fs.statSync(check.resolved).isDirectory()) {
-    return { ok: false, error: `cwd is not an existing directory: ${rawCwd}` };
-  }
-  return { ok: true, cwd: check.resolved };
 }
 
 function toTimeoutMs(rawSec: unknown, fallbackMs: number): { ok: true; ms: number } | { ok: false; error: string } {
@@ -101,7 +79,7 @@ function formatFullEntry(name: string, res: ExecResult): string {
 }
 
 export const runChecksTool: McpToolDefinition = {
-  name: 'run_checks',
+  name: 'batch_check',
   description:
     'Run 1..12 non-interactive shell commands concurrently with fail-closed safety checks, timeout cleanup, and compact or full output.',
   inputSchema: {

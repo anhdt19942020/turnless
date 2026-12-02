@@ -175,7 +175,7 @@ describe('checkCommandSafety', () => {
   });
 });
 
-describe('apply_edits tool', () => {
+describe('batch_edit tool', () => {
   it('applies multi-file edits atomically and preserves line endings', async () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-apply-ok-'));
     try {
@@ -385,7 +385,7 @@ describe('apply_edits tool', () => {
   });
 });
 
-describe('run_checks tool', () => {
+describe('batch_check tool', () => {
   it('runs commands concurrently and respects compact vs full output', async () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-checks-ok-'));
     try {
@@ -450,9 +450,9 @@ describe('run_checks tool', () => {
 
       const timeoutRes = await runChecksTool.handler(
         {
-          timeoutSec: 0.15,
+          timeoutSec: 0.5,
           commands: [
-            { name: 'slow', command: 'node -e "setTimeout(() => {}, 1200)"' },
+            { name: 'slow', command: 'node -e "setTimeout(() => {}, 2500)"' },
             { name: 'fail', command: 'node -e "console.error(\'boom-error\'); process.exit(2)"' },
           ],
         },

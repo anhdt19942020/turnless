@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to `turnless` will be documented in this file.
+
+## [0.2.0] - 2026-12-02
+
+### Breaking Changes
+- Renamed the 5 MCP tools to a uniform `batch_*` family (`tools/list` exposes exactly these 5 tools with zero legacy duplicates):
+  - `batch_search` (unchanged)
+  - `outline` → `batch_outline`
+  - `read_ranges` → `batch_read`
+  - `apply_edits` → `batch_edit`
+  - `run_checks` → `batch_check`
+
+### Added
+- **5 new capability-aware host adapters** (both `--scope user` and `--scope project`):
+  - `antigravity` (alias `agy`): self-contained native plugin (`plugin.json`, `mcp_config.json`, `hooks.json` `SessionStart` → `injectSteps`, `rules/AGENTS.md`).
+  - `codex`: comment-preserving `[mcp_servers.turnless]` in `config.toml`, `SessionStart` hook in `hooks.json`, managed block in `AGENTS.md`.
+  - `deepseek` (alias `dsh`): Cordis patch entry in `cordis.patch.yml` (`@deepseek-ai/dsh-mcp-client` with `--snapshot-instructions` feeding `initialize.instructions` into `ctx.systemPrompt`) and managed block in `AGENTS.md`.
+  - `gemini`: `mcpServers.turnless` + `hooks.SessionStart` in `settings.json`, managed block in `GEMINI.md`.
+  - `opencode`: `mcp.servers.turnless` in `opencode.json`, `experimental.chat.system.transform` snapshot plugin, managed block in `AGENTS.md`.
+- **MCP read/search & server upgrades:**
+  - `batch_read`: `symbols` lookup sharing the `batch_outline` parser (single read per file, explicit ambiguity reporting, closest-name suggestions when not found).
+  - `batch_search`: `type: "fuzzy"` path-only matching with basename & word-boundary priority and capped output.
+  - `turnless serve` / `turnless mcp`: opt-in `--snapshot-instructions` flag delivering the workspace snapshot via MCP `initialize.instructions` for hookless hosts.
+- **Shared adapter utilities & zero-dependency formatters:** `shared.ts`, `managed-block.ts`, `toml-section.ts`, `cordis-patch.ts`.
+- **Benchmarks:** Extended `benchmark/offline-analyze.ts` with Codex and Antigravity JSONL transcript parsers and added `--host <claude|codex>` support to `benchmark/live-ab.ts`.
+
+### Fixed
+- `batch_outline`: fixed `findBraceBlockEnd` so `{}` inside parameter defaults (`= {}`), destructuring, pre-parameter generics, and inline union return types (`): { ok: true } | { ok: false } {`) no longer terminate function spans early; improved multi-line TypeScript function/method signature matching.
+- `batch_search`: fixed `glob` queries to honor `caseSensitive: false`.
+
+## [0.1.0] - 2026-12-02
+- Initial release with 5 MCP tools, workspace snapshot hooks/extensions, Claude Code / Cursor / OMP adapters, and offline + live A/B benchmark suite.

@@ -1,10 +1,10 @@
 # turnless
 
-**Giảm số lượt (turn) và token cho Claude Code, Cursor & OMP.**
+**Giảm số lượt (turn) và token trên 8 AI coding harness.**
 
-[English (README.md)](README.md) · [Chính sách bảo mật](SECURITY.md) · [Đóng góp](CONTRIBUTING.md)
+[English (README.md)](README.md) · [Changelog](CHANGELOG.md) · [Chính sách bảo mật](SECURITY.md) · [Đóng góp](CONTRIBUTING.md)
 
-`turnless` là bộ công cụ MCP TypeScript **không phụ thuộc runtime bên ngoài (0 runtime dependencies)** gồm 5 tool gộp thao tác có giới hạn kích thước đầu ra (`batch_search`, `outline`, `read_ranges`, `apply_edits`, `run_checks`), hook/extension tạo workspace snapshot lúc mở phiên, và bộ rule điều hướng công cụ cho **Claude Code**, **Cursor** và **OMP (Oh My Pi)**.
+`turnless` là bộ công cụ MCP TypeScript **không phụ thuộc runtime bên ngoài (0 runtime dependencies)** gồm 5 tool gộp thao tác có giới hạn kích thước đầu ra (`batch_search`, `batch_outline`, `batch_read`, `batch_edit`, `batch_check` — tổng schema `tools/list` **7,198 byte**), workspace snapshot lúc mở phiên, và bộ rule điều hướng công cụ cho **Claude Code**, **Cursor**, **OMP (Oh My Pi)**, **Antigravity (`agy`)**, **Codex CLI**, **DeepSeek Harness (`dsh`)**, **Gemini CLI** và **OpenCode**.
 
 ---
 
@@ -12,8 +12,8 @@
 
 Mỗi AI coding harness có điểm nghẽn khác nhau:
 
-- **Claude Code & Cursor** đã hỗ trợ gọi nhiều tool song song trong một turn và không có bước cloud safety review cho từng tool call. Lợi ích thực tế đến từ **gộp các chuỗi tìm kiếm / kiểm tra / audit nhiều bước**, **gộp sửa nhiều file kèm lệnh `verify` trong một lần gọi**, **giới hạn dung lượng output chống tràn context** (mặc định `8,000` ký tự / `65,536` byte), và **bỏ qua lượt dò cấu trúc repo ban đầu** nhờ session-start snapshot.
-- **OMP (Oh My Pi)** có mật độ chuỗi gọi tool tuần tự cao hơn nhiều trong transcript thực tế, nên việc gộp tìm kiếm, đọc file và kiểm tra giúp giảm đáng kể tổng số tool call.
+- **Claude Code & Cursor** đã hỗ trợ gọi nhiều tool song song trong một turn và không có bước cloud safety review cho từng tool call. Lợi ích thực tế đến từ **gộp các chuỗi tìm kiếm / kiểm tra / audit nhiều bước**, **đọc thẳng symbol theo tên hoặc nhiều đoạn dòng trong 1 lần gọi**, **gộp sửa nhiều file kèm lệnh `verify`**, **giới hạn dung lượng output chống tràn context** (mặc định `8,000` ký tự / `65,536` byte), và **bỏ qua lượt dò cấu trúc repo ban đầu** nhờ session-start snapshot.
+- **OMP (Oh My Pi)** và **Antigravity** có mật độ chuỗi đọc/tìm tuần tự cao hơn nhiều trong transcript thực tế, nên việc gộp tìm kiếm, outline, đọc file và kiểm tra giúp giảm đáng kể tổng số tool call.
 
 Mọi số liệu bên dưới đều được đo trực tiếp trên bộ benchmark của repo này — không hứa hẹn con số "nhanh hơn X%" trước khi đo.
 
@@ -28,21 +28,26 @@ Yêu cầu **Node.js >= 20**.
 npx turnless install --host claude
 npx turnless install --host cursor
 npx turnless install --host omp
+npx turnless install --host antigravity   # alias: agy
+npx turnless install --host codex
+npx turnless install --host deepseek      # alias: dsh
+npx turnless install --host gemini
+npx turnless install --host opencode
 
 # Kiểm tra MCP stdio server, đủ 5 tool, rule và session-start snapshot
-npx turnless doctor --host claude
+npx turnless doctor --host codex
 
-# Gỡ cài đặt sạch phần của turnless (giữ nguyên MCP và hook sẵn có)
-npx turnless uninstall --host claude
+# Gỡ cài đặt sạch phần của turnless (giữ nguyên cấu hình, hook và comment sẵn có)
+npx turnless uninstall --host codex
 ```
 
 ### Tùy chọn CLI
 
-- `--host <claude|cursor|omp>` — host mục tiêu (bắt buộc cho `install`, `doctor`, `uninstall`)
-- `--scope <user|project>` — cài ở user home (`~/.claude`, `~/.cursor`, `~/.omp/agent`) hoặc project hiện tại
+- `--host <claude|cursor|omp|antigravity|codex|deepseek|gemini|opencode>` — host mục tiêu (`agy` -> `antigravity`, `dsh` -> `deepseek`)
+- `--scope <user|project>` — cài ở user home hoặc project hiện tại
 - `--dry-run` — xem trước thay đổi mà không ghi file
 - `--json` — xuất kết quả `install` / `doctor` dạng JSON
-- `turnless serve` — chạy trực tiếp MCP JSON-RPC 2.0 stdio server
+- `turnless serve [--cwd <dir>] [--snapshot-instructions]` — chạy trực tiếp MCP JSON-RPC 2.0 stdio server (tùy chọn gắn workspace snapshot vào `initialize.instructions`)
 - `turnless snapshot [--cwd <dir>]` — in workspace snapshot chỉ-đọc
 
 ### Chế độ Plugin cho Claude Code
@@ -57,13 +62,18 @@ claude --plugin-dir ./claude-plugin
 
 ## Cấu hình cài đặt theo từng Host
 
-| Host | Đăng ký MCP | Session-Start Snapshot | Rule điều hướng |
-| :--- | :--- | :--- | :--- |
-| **Claude Code** | `~/.claude.json` (`mcpServers.turnless`) + plugin files | `~/.claude/settings.json` (`SessionStart` hook) | `~/.claude/rules/turnless.md` |
-| **Cursor** | `~/.cursor/mcp.json` (`mcpServers.turnless`) | `~/.cursor/hooks.json` (`sessionStart` hook) | `~/.cursor/rules/turnless.mdc` (`alwaysApply: true`) |
-| **OMP** | `~/.omp/agent/mcp.json` (`mcpServers.turnless`) | `~/.omp/agent/extensions/turnless-snapshot.js` (`before_agent_start`) | `~/.omp/agent/rules/turnless.md` (`alwaysApply: true`) |
+Mọi thao tác cập nhật file có sẵn (JSON, TOML, Cordis YAML, hoặc `AGENTS.md`/`GEMINI.md` dùng chung) đều tạo bản sao lưu `.bak-turnless` một lần, ghi atomic và giữ nguyên comment cũng như nội dung của người dùng. Các file Markdown dùng chung được quản lý bằng marker block (`<!-- turnless:start -->...<!-- turnless:end -->`) để `uninstall` chỉ xóa đúng phần của `turnless`.
 
-Mọi thao tác gộp JSON đều tạo bản sao lưu `.bak-turnless` một lần và giữ nguyên toàn bộ MCP server / hook sẵn có của người dùng.
+| Host | Alias | Đăng ký MCP (`user` / `project`) | Session-Start Snapshot | Rule điều hướng |
+| :--- | :--- | :--- | :--- | :--- |
+| **Claude Code** | — | `~/.claude.json` / `.mcp.json` (`mcpServers.turnless`) | `settings.json` (`SessionStart` hook) | `rules/turnless.md` |
+| **Cursor** | — | `~/.cursor/mcp.json` / `.cursor/mcp.json` | `hooks.json` (`sessionStart` hook) | `rules/turnless.mdc` (`alwaysApply: true`) |
+| **OMP** | — | `~/.omp/agent/mcp.json` / `.omp/mcp.json` | `extensions/turnless-snapshot.js` (`before_agent_start`) | `rules/turnless.md` (`alwaysApply: true`) |
+| **Antigravity** | `agy` | Native plugin `~/.gemini/config/plugins/turnless/` / `.agents/plugins/turnless/` (`mcp_config.json`) | Native plugin `hooks.json` (`SessionStart` -> `injectSteps`) | Native plugin `rules/AGENTS.md` |
+| **Codex CLI** | — | `~/.codex/config.toml` / `.codex/config.toml` (`[mcp_servers.turnless]`) | `hooks.json` (`SessionStart` stdout; xác nhận `/hooks` trong Codex TUI nếu được hỏi) | Managed block trong `~/.codex/AGENTS.md` / `./AGENTS.md` |
+| **DeepSeek Harness** | `dsh` | `$DSH_HOME/cordis.patch.yml` / `.dsh/cordis.patch.yml` (`@deepseek-ai/dsh-mcp-client`; scope project truyền `--patch .dsh/cordis.patch.yml`) | Native qua MCP `initialize.instructions` (`--snapshot-instructions` -> `ctx.systemPrompt` `mcp:turnless`) | Managed block trong `$DSH_HOME/AGENTS.md` / `./AGENTS.md` |
+| **Gemini CLI** | — | `~/.gemini/settings.json` / `.gemini/settings.json` (`mcpServers.turnless`) | `settings.json` (`hooks.SessionStart` -> `additionalContext`) | Managed block trong `~/.gemini/GEMINI.md` / `./GEMINI.md` |
+| **OpenCode** | — | `~/.config/opencode/opencode.json` / `./opencode.json` (`mcp.servers.turnless`, `type: "local"`) | `plugins/turnless-snapshot.js` (`experimental.chat.system.transform`) | Managed block trong `~/.config/opencode/AGENTS.md` / `./AGENTS.md` |
 
 ---
 
@@ -73,11 +83,11 @@ Mọi tool đều kiểm tra ranh giới thư mục `cwd` (`resolveSafePath`) v�
 
 | Tool | Công dụng | Tham số chính |
 | :--- | :--- | :--- |
-| `batch_search` | Chạy 1–20 truy vấn `text`, `regex`, `glob`, hoặc `git` chỉ-đọc trong 1 lần gọi (ưu tiên `rg` nếu có, tự fallback sang pure-Node) | `queries`, `cwd`, `maxChars` |
-| `outline` | Trích xuất cấu trúc symbol và dải dòng `[startLine, endLine]` (1-based) cho 1–40 file (TS/JS, Python, Go, Rust, Java/C#/PHP, MD, JSON, YAML, CSS, HTML) | `paths`, `cwd`, `maxChars` |
-| `read_ranges` | Đọc nhiều đoạn dòng trên nhiều file (`files` hoặc chuỗi ngắn `"src/a.ts:1-40,90-120"`) | `files` / `specs`, `cwd`, `maxChars` |
-| `apply_edits` | Sửa/tạo nhiều file nguyên tử (`dryRun`, giữ nguyên CRLF/LF, rollback khi lỗi) + tùy chọn chạy `verify` ngay sau khi sửa | `edits`, `dryRun`, `verify`, `verifyTimeoutSec`, `maxChars` |
-| `run_checks` | Chạy đồng thời 1–12 lệnh (`concurrency` 1–8) với đầu ra `compact` gọn lỗi hoặc `full` | `commands`, `concurrency`, `timeoutSec`, `outputMode`, `maxChars` |
+| `batch_search` | Chạy 1–20 truy vấn `text`, `regex`, `glob` (hỗ trợ `caseSensitive`), `fuzzy` (tìm đường dẫn file), hoặc `git` chỉ-đọc trong 1 lần gọi | `queries`, `cwd`, `maxChars` |
+| `batch_outline` | Trích xuất cấu trúc symbol và dải dòng `[startLine, endLine]` (1-based) cho 1–40 file (TS/JS, Python, Go, Rust, Java/C#/PHP, MD, JSON, YAML, CSS, HTML) | `paths`, `cwd`, `maxChars` |
+| `batch_read` | Đọc nhiều đoạn dòng (`files`/`specs`) và/hoặc tra cứu `symbols` (`"fn"`, `"Class.method"`) trong 1 lần đọc mỗi file, báo rõ trùng tên và gợi ý gần nhất | `files` / `specs`, `symbols`, `cwd`, `maxChars` |
+| `batch_edit` | Sửa/tạo nhiều file nguyên tử (`dryRun`, giữ nguyên CRLF/LF, rollback khi lỗi ghi) + tùy chọn chạy `verify` ngay sau khi sửa | `edits`, `dryRun`, `verify`, `verifyTimeoutSec`, `maxChars` |
+| `batch_check` | Chạy đồng thời 1–12 lệnh (`concurrency` 1–8) với đầu ra `compact` gọn lỗi hoặc `full` | `commands`, `concurrency`, `timeoutSec`, `outputMode`, `maxChars` |
 
 ---
 
@@ -86,7 +96,7 @@ Mọi tool đều kiểm tra ranh giới thư mục `cwd` (`resolveSafePath`) v�
 Do MCP tool chạy ngoài lớp hook Bash mặc định của host, `turnless` tự áp đặt lớp phòng thủ fail-closed ([SECURITY.md](SECURITY.md)):
 
 - **Khóa phạm vi thư mục & symlink:** `resolveSafePath` phân giải `realpath` tới thư mục cha tồn tại gần nhất, chặn `..`, đường dẫn tuyệt đối/UNC ngoài workspace, ký tự null, và symlink/junction trỏ ra ngoài `cwd`.
-- **Danh sách chặn lệnh mặc định:** `run_checks` và `apply_edits.verify` chặn xóa đệ quy (`rm -rf`, `del /s`, `rd /s`, `Remove-Item -Recurse -Force`), format ổ đĩa (`mkfs`, `dd of=/dev/`), leo thang quyền (`sudo`, `su`, `doas`, `runas`), `chmod 777`, tắt máy / `taskkill /f`, lệnh git phá hủy hoặc đẩy ra ngoài (`git push`, `git reset --hard`, `git clean -f`, `git branch -D`), `npm publish`, `curl | sh`, `iwr | iex`, `eval`/`Invoke-Expression`, SQL phá hủy (`DROP DATABASE`, `DROP TABLE`, `TRUNCATE TABLE`), và fork bomb. Có thể bổ sung qua `TURNLESS_EXTRA_DENY`.
+- **Danh sách chặn lệnh mặc định:** `batch_check` và `batch_edit.verify` chặn xóa đệ quy (`rm -rf`, `del /s`, `rd /s`, `Remove-Item -Recurse -Force`), format ổ đĩa (`mkfs`, `dd of=/dev/`), leo thang quyền (`sudo`, `su`, `doas`, `runas`), `chmod 777`, tắt máy / `taskkill /f`, lệnh git phá hủy hoặc đẩy ra ngoài (`git push`, `git reset --hard`, `git clean -f`, `git branch -D`), `npm publish`, `curl | sh`, `iwr | iex`, `eval`/`Invoke-Expression`, SQL phá hủy (`DROP DATABASE`, `DROP TABLE`, `TRUNCATE TABLE`), và fork bomb. Có thể bổ sung qua `TURNLESS_EXTRA_DENY`.
 - **Allowlist cho Git chỉ-đọc:** `batch_search(type: "git")` chặn metacharacter shell và chỉ chạy `execArgs('git', ..., { shell: false })` với danh sách subcommand/flag chỉ-đọc hợp lệ.
 - **Bảo vệ bí mật ở Snapshot:** `buildWorkspaceSnapshot` bỏ qua toàn bộ file `.env*`.
 
@@ -94,19 +104,21 @@ Do MCP tool chạy ngoài lớp hook Bash mặc định của host, `turnless` t
 
 ## Kết quả Benchmark đo được
 
-### 1. Phân tích Transcript Offline (786 phiên thực tế)
+### 1. Phân tích Transcript Offline (858 phiên thực tế)
 
-Đo bằng `benchmark/offline-analyze.ts` trên transcript `.jsonl` thực tế của Claude Code và OMP (`benchmark/results/offline-summary.json`, đã ẩn toàn bộ đường dẫn/prompt):
+Đo bằng `benchmark/offline-analyze.ts` trên transcript `.jsonl` thực tế của Claude Code, OMP, Codex CLI và Antigravity (`benchmark/results/offline-summary.json`, đã ẩn toàn bộ đường dẫn/prompt):
 
 | Host | Số phiên | Tổng Tool Call | Dự kiến sau Turnless | Số Call tiết kiệm | Turn ước tính tiết kiệm | Output quá lớn (>8k ký tự) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Claude Code** | 635 | 75,908 | 72,777 | 3,131 (**4.1%**) | 1,512 | 2,787 |
-| **OMP** | 151 | 16,058 | 7,443 | 8,615 (**53.6%**) | 2,653 | 1,487 |
-| **Tổng hợp** | **786** | **91,966** | **80,220** | **11,746 (12.8%)** | **4,165** | **4,274** |
+| **Claude Code** | 651 | 76,048 | 72,905 | 3,143 (**4.1%**) | 1,516 | 2,800 |
+| **OMP** | 155 | 16,605 | 7,589 | 9,016 (**54.3%**) | 2,749 | 1,576 |
+| **Antigravity** | 32 | 2,956 | 1,536 | 1,420 (**48.0%**) | 320 | 0 |
+| **Codex CLI** | 20 | 618 | 618 | 0 (0.0%) | 0 | 171 |
+| **Tổng hợp** | **858** | **96,227** | **82,648** | **13,579 (14.1%)** | **4,585** | **4,547** |
 
 > Lưu ý: Số liệu offline là ước tính từ mẫu cụm gọi tool (`estimatedOnly: true`), không phải telemetry thanh toán API.
 
-### 2. Benchmark A/B Trực tiếp (`claude -p`, 6 tác vụ)
+### 2. Benchmark A/B Trực tiếp (`claude -p`, 6 tác vụ — Baseline v0.1.0)
 
 Đo bằng `benchmark/live-ab.ts` trên các bản sao độc lập của repo mẫu TypeScript 16 file (`benchmark/results/live-ab-summary.json`), so sánh tool mặc định (`control`) với `turnless` MCP + routing rules + workspace snapshot:
 
@@ -121,7 +133,7 @@ Do MCP tool chạy ngoài lớp hook Bash mặc định của host, `turnless` t
 | **Tổng (6/6 đạt)** | **6/6** | **6/6** | **37** | **33** | **-4 (-10.8%)** | **121.7s** | **132.3s** |
 
 **Nhận xét thẳng thắn:**
-- Các tác vụ **đọc, audit nhiều file và tổng hợp lỗi nhiều lệnh** (`t1`, `t4`, `t6`) giảm **20%–42.9% số lượt** nhờ `batch_search`, `outline`, `read_ranges` và `run_checks`.
+- Các tác vụ **đọc, audit nhiều file và tổng hợp lỗi nhiều lệnh** (`t1`, `t4`, `t6`) giảm **20%–42.9% số lượt** nhờ `batch_search`, `batch_outline`, `batch_read` và `batch_check`.
 - Các tác vụ **sửa nhiều file trên Claude Code** (`t2`, `t3`, `t5`) tương đương về trung bình do Claude Code đã gọi song song nhiều `Edit` trong cùng một turn, còn trên phiên ngắn 15–40s thì chi phí schema MCP nhỉnh hơn nhẹ (`$8.02` control vs `$8.09` turnless cho cả 6 tác vụ).
 
 ---
@@ -131,11 +143,11 @@ Do MCP tool chạy ngoài lớp hook Bash mặc định của host, `turnless` t
 ```bash
 npm run verify
 
-# Phân tích transcript offline (đọc ~/.claude/projects và ~/.omp/agent/sessions cục bộ)
+# Phân tích transcript offline (đọc Claude, OMP, Codex và Antigravity cục bộ)
 npm run bench:offline -- --out benchmark/results/offline-summary.json
 
-# Benchmark A/B trực tiếp (cần đăng nhập Claude Code CLI và dùng quota)
-npm run bench:live -- --out benchmark/results/live-ab-summary.json
+# Benchmark A/B trực tiếp (cần đăng nhập CLI và dùng quota)
+npm run bench:live -- --host claude --out benchmark/results/live-ab-summary.json
 ```
 
 ---

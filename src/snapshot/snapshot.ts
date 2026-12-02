@@ -134,7 +134,7 @@ export function buildWorkspaceSnapshot(cwd: string, opts: SnapshotOptions = {}):
   }
 
   sections.push(
-    'Tip: Use turnless MCP tools to save turns & tokens: batch_search (multi-query + read-only git), outline (symbols), read_ranges (multi-file slices), apply_edits (atomic multi-file + verify), run_checks (concurrent checks).',
+    'Tip: Use turnless MCP tools to save turns & tokens: batch_search (multi-query + read-only git), batch_outline (symbols), batch_read (multi-file slices & symbols), batch_edit (atomic multi-file + verify), batch_check (concurrent checks).',
   );
 
   return capOutput(sections.join('\n'), maxChars).text;

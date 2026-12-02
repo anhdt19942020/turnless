@@ -1,7 +1,7 @@
 {
   "name": "turnless",
-  "version": "0.1.0",
-  "description": "Fewer turns, fewer tokens for Claude Code, Cursor & OMP",
+  "version": "0.2.0",
+  "description": "Fewer turns, fewer tokens for Claude Code, Cursor, OMP, Antigravity, Codex, DeepSeek Harness, Gemini CLI & OpenCode",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -13,6 +13,7 @@
   "files": [
     "dist",
     "claude-plugin",
+    "CHANGELOG.md",
     "README.md",
     "README.vi.md",
     "LICENSE",
@@ -45,6 +46,11 @@
     "claude-code",
     "cursor",
     "omp",
+    "antigravity",
+    "codex",
+    "deepseek",
+    "gemini-cli",
+    "opencode",
     "ai-agents",
     "token-optimization"
   ]

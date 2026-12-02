@@ -6,7 +6,7 @@ import { execArgs } from '../core/process.js';
 import { resolveSafePath, validateReadOnlyGitArgs } from '../core/safety.js';
 import type { McpToolDefinition, ToolCallResult } from '../mcp/server.js';
 
-type QueryType = 'text' | 'regex' | 'glob' | 'git';
+type QueryType = 'text' | 'regex' | 'glob' | 'fuzzy' | 'git';
 type OutputMode = 'content' | 'files_with_matches' | 'count';
 type SortBy = 'path' | 'mtime';
 
@@ -27,7 +27,7 @@ interface SearchFileItem extends WalkFileEntry {
   relFromSearchRoot: string;
 }
 
-const VALID_QUERY_TYPES = new Set<QueryType>(['text', 'regex', 'glob', 'git']);
+const VALID_QUERY_TYPES = new Set<QueryType>(['text', 'regex', 'glob', 'fuzzy', 'git']);
 const VALID_OUTPUT_MODES = new Set<OutputMode>(['content', 'files_with_matches', 'count']);
 const VALID_SORT_BY = new Set<SortBy>(['path', 'mtime']);
 const MAX_QUERIES = 20;
@@ -171,9 +171,14 @@ function globBranchToRegExpSource(branch: string, matchBasenameIfNoSlash: boolea
   return regexSrc;
 }
 
-function compileGlobMatcher(pattern: string, matchBasenameIfNoSlash: boolean): (relPath: string) => boolean {
+function compileGlobMatcher(
+  pattern: string,
+  matchBasenameIfNoSlash: boolean,
+  caseSensitive = true,
+): (relPath: string) => boolean {
   const branches = expandBraces(pattern.trim()).filter(Boolean);
-  const regexes = branches.map((b) => new RegExp(globBranchToRegExpSource(b, matchBasenameIfNoSlash)));
+  const flags = caseSensitive ? '' : 'i';
+  const regexes = branches.map((b) => new RegExp(globBranchToRegExpSource(b, matchBasenameIfNoSlash), flags));
   return (relPath: string): boolean => {
     const normalized = relPath.replace(/\\/g, '/');
     return regexes.some((re) => re.test(normalized));
@@ -465,7 +470,7 @@ function runGlobSearch(
 ): string[] {
   const maxResults = clampInt(query.maxResults, DEFAULT_MAX_RESULTS, 1, MAX_ALLOWED_RESULTS);
   const sortBy = query.sortBy ?? 'path';
-  const matcher = compileGlobMatcher(query.pattern, false);
+  const matcher = compileGlobMatcher(query.pattern, false, query.caseSensitive ?? true);
 
   const files = sortFiles(collectCandidateFiles(targetCwd, targetPath), sortBy);
   const matches: string[] = [];
@@ -476,6 +481,86 @@ function runGlobSearch(
     }
   }
   return matches;
+}
+
+function isWordBoundary(target: string, idx: number): boolean {
+  if (idx === 0) return true;
+  const prev = target[idx - 1]!;
+  const curr = target[idx]!;
+  if (prev === '/' || prev === '-' || prev === '_' || prev === '.') return true;
+  return prev >= 'a' && prev <= 'z' && curr >= 'A' && curr <= 'Z';
+}
+
+function scoreFuzzyPath(query: string, relPath: string, caseSensitive: boolean): number | null {
+  const needle = caseSensitive ? query.trim() : query.trim().toLowerCase();
+  if (!needle) return null;
+  const hay = caseSensitive ? relPath : relPath.toLowerCase();
+
+  const slashIdx = relPath.lastIndexOf('/');
+  const baseStart = slashIdx + 1;
+  const baseOrig = relPath.slice(baseStart);
+  const baseCompare = caseSensitive ? baseOrig : baseOrig.toLowerCase();
+
+  // Subsequence scan on full relPath
+  let qi = 0;
+  let score = 0;
+  let lastMatchIdx = -2;
+  for (let i = 0; i < hay.length && qi < needle.length; i++) {
+    if (hay[i] !== needle[qi]) continue;
+    let charScore = 1;
+    if (i >= baseStart) charScore += 6;
+    if (i === lastMatchIdx + 1) charScore += 8;
+    else if (lastMatchIdx >= 0) charScore -= Math.min(3, (i - lastMatchIdx - 1) * 0.25);
+    if (isWordBoundary(relPath, i)) charScore += 6;
+    score += charScore;
+    lastMatchIdx = i;
+    qi++;
+  }
+
+  if (qi < needle.length) return null;
+
+  // Strong basename priority bonuses
+  if (baseCompare === needle) score += 100;
+  else if (baseCompare.startsWith(needle)) score += 50;
+  else if (baseCompare.includes(needle)) score += 25;
+
+  // Prefer shorter paths on ties
+  score -= relPath.length * 0.05;
+  return score;
+}
+
+function runFuzzyPathSearch(
+  targetCwd: string,
+  targetPath: string,
+  query: SearchQueryInput,
+): string[] {
+  const maxResults = clampInt(query.maxResults, DEFAULT_MAX_RESULTS, 1, MAX_ALLOWED_RESULTS);
+  const caseSensitive = query.caseSensitive ?? false;
+
+  let files = collectCandidateFiles(targetCwd, targetPath);
+  if (query.glob) {
+    const globMatcher = compileGlobMatcher(query.glob, true, true);
+    files = files.filter((f) => globMatcher(f.relFromSearchRoot));
+  }
+
+  const scored: Array<{ file: SearchFileItem; score: number }> = [];
+  for (const file of files) {
+    const score = scoreFuzzyPath(query.pattern, file.relPath, caseSensitive);
+    if (score !== null) {
+      scored.push({ file, score });
+    }
+  }
+
+  scored.sort((a, b) =>
+    b.score - a.score
+    || a.file.relPath.length - b.file.relPath.length
+    || a.file.relPath.localeCompare(b.file.relPath));
+
+  const limited = scored.slice(0, maxResults).map((s) => s.file.relPath);
+  if (scored.length > maxResults) {
+    limited.push(`... (+${scored.length - maxResults} more matches)`);
+  }
+  return limited;
 }
 
 async function runGitSearch(
@@ -520,7 +605,7 @@ function validateQueryShape(raw: unknown, idx: number): { ok: true; query: Searc
   const obj = raw as Record<string, unknown>;
   const type = obj.type === undefined ? 'text' : obj.type;
   if (typeof type !== 'string' || !VALID_QUERY_TYPES.has(type as QueryType)) {
-    return { ok: false, error: `Query #${idx + 1} has invalid type "${String(type)}"; expected text|regex|glob|git` };
+    return { ok: false, error: `Query #${idx + 1} has invalid type "${String(type)}"; expected text|regex|glob|fuzzy|git` };
   }
 
   if (typeof obj.pattern !== 'string' || obj.pattern.trim().length === 0) {
@@ -560,7 +645,7 @@ function validateQueryShape(raw: unknown, idx: number): { ok: true; query: Searc
 export const batchSearchTool: McpToolDefinition = {
   name: 'batch_search',
   description:
-    'Run 1 to 20 parallel text, regex, glob, or read-only git queries inside the workspace in a single call.',
+    'Run 1 to 20 parallel text, regex, glob, fuzzy path, or read-only git queries inside the workspace in a single call.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -573,7 +658,7 @@ export const batchSearchTool: McpToolDefinition = {
         items: {
           type: 'object',
           properties: {
-            type: { type: 'string', enum: ['text', 'regex', 'glob', 'git'], description: 'Defaults to "text" if omitted' },
+            type: { type: 'string', enum: ['text', 'regex', 'glob', 'fuzzy', 'git'], description: 'Defaults to "text" if omitted' },
             pattern: { type: 'string' },
             path: { type: 'string' },
             glob: { type: 'string' },
@@ -587,7 +672,7 @@ export const batchSearchTool: McpToolDefinition = {
           required: ['pattern'],
         },
       },
-      type: { type: 'string', enum: ['text', 'regex', 'glob', 'git'], description: 'Single-query shorthand type (defaults to "text")' },
+      type: { type: 'string', enum: ['text', 'regex', 'glob', 'fuzzy', 'git'], description: 'Single-query shorthand type (defaults to "text")' },
       pattern: { type: 'string', description: 'Single-query shorthand pattern' },
       path: { type: 'string' },
       glob: { type: 'string' },
@@ -671,6 +756,16 @@ export const batchSearchTool: McpToolDefinition = {
         if (q.type === 'glob') {
           try {
             const matches = runGlobSearch(targetCwd, targetPath, q);
+            return `${header}\n${matches.length > 0 ? matches.join('\n') : '(no matches)'}`;
+          } catch (err) {
+            hasFatalOrSafetyError = true;
+            return `${header}\n[error] ${(err as Error).message}`;
+          }
+        }
+
+        if (q.type === 'fuzzy') {
+          try {
+            const matches = runFuzzyPathSearch(targetCwd, targetPath, q);
             return `${header}\n${matches.length > 0 ? matches.join('\n') : '(no matches)'}`;
           } catch (err) {
             hasFatalOrSafetyError = true;

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { capOutput } from '../core/budget.js';
 import { detectLineEnding, isBinaryBuffer, normalizeLineEndings, writeFileAtomic } from '../core/fs-utils.js';
 import { execCommand } from '../core/process.js';
-import { checkCommandSafety, resolveSafePath } from '../core/safety.js';
+import { checkCommandSafety, resolveRootCwd, resolveSafePath } from '../core/safety.js';
 import type { McpToolDefinition, ToolCallResult } from '../mcp/server.js';
 
 interface HunkInput {
@@ -49,26 +49,6 @@ function errorResult(message: string): ToolCallResult {
     content: [{ type: 'text', text: message }],
     isError: true,
   };
-}
-
-function resolveRootCwd(rawCwd: unknown, defaultCwd: string): { ok: true; cwd: string } | { ok: false; error: string } {
-  if (rawCwd === undefined) {
-    const check = resolveSafePath(defaultCwd, '.');
-    if (!check.ok) return { ok: false, error: check.error };
-    if (!fs.existsSync(check.resolved) || !fs.statSync(check.resolved).isDirectory()) {
-      return { ok: false, error: `Workspace cwd is not a directory: ${defaultCwd}` };
-    }
-    return { ok: true, cwd: check.resolved };
-  }
-  if (typeof rawCwd !== 'string' || rawCwd.trim().length === 0) {
-    return { ok: false, error: 'cwd must be a non-empty string' };
-  }
-  const check = resolveSafePath(defaultCwd, rawCwd);
-  if (!check.ok) return { ok: false, error: check.error };
-  if (!fs.existsSync(check.resolved) || !fs.statSync(check.resolved).isDirectory()) {
-    return { ok: false, error: `cwd is not an existing directory: ${rawCwd}` };
-  }
-  return { ok: true, cwd: check.resolved };
 }
 
 function buildLineStarts(contentLf: string): number[] {
@@ -457,7 +437,7 @@ const HUNK_ITEM_SCHEMA = {
 } as const;
 
 export const applyEditsTool: McpToolDefinition = {
-  name: 'apply_edits',
+  name: 'batch_edit',
   description:
     'Atomically validate and apply multi-file edits (create or hunks) in memory before touching disk, with rollback on failure and optional safe inline verify.',
   inputSchema: {
