@@ -177,7 +177,7 @@ function checkTestsAndTypecheck(repoDir: string, env: NodeJS.ProcessEnv): TaskVa
       return { passed: false, reason: 'tsc failed' };
     }
   }
-  const testRes = runRepoCommand(process.execPath, ['--test', 'tests/*.test.mjs'], repoDir, env);
+  const testRes = runRepoCommand(process.execPath, ['--test', 'tests'], repoDir, env);
   if (!testRes.ok) {
     return { passed: false, reason: 'node --test failed' };
   }
