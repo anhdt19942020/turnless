@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-02T11:38:57.908Z",
+  "methodology": {
+    "estimatedOnly": true,
+    "charsPerToken": 4,
+    "savedCallOverheadTokens": 30,
+    "savedTurnOverheadTokens": 1500,
+    "oversizedOutputCapChars": 8000,
+    "note": "Estimated call, turn, and token savings derived from burst patterns; not billed telemetry."
+  },
+  "hosts": {
+    "claude": {
+      "sessionsAnalyzed": 635,
+      "totalToolCalls": 75908,
+      "batchableCalls": 4396,
+      "projectedTurnlessCalls": 72777,
+      "callsSaved": 3131,
+      "callsSavedPct": 4.1,
+      "estimatedTurnsSaved": 1512,
+      "estimatedTokensSaved": 30747800,
+      "oversizedToolOutputs": 2787,
+      "burstBreakdown": {
+        "searchBursts": 427,
+        "readBursts": 816,
+        "editVerifyBursts": 22,
+        "checkBursts": 0,
+        "coldStartBursts": 5
+      }
+    },
+    "omp": {
+      "sessionsAnalyzed": 151,
+      "totalToolCalls": 16058,
+      "batchableCalls": 9875,
+      "projectedTurnlessCalls": 7443,
+      "callsSaved": 8615,
+      "callsSavedPct": 53.6,
+      "estimatedTurnsSaved": 2653,
+      "estimatedTokensSaved": 6329997,
+      "oversizedToolOutputs": 1487,
+      "burstBreakdown": {
+        "searchBursts": 407,
+        "readBursts": 848,
+        "editVerifyBursts": 5,
+        "checkBursts": 0,
+        "coldStartBursts": 7
+      }
+    }
+  },
+  "combined": {
+    "sessionsAnalyzed": 786,
+    "totalToolCalls": 91966,
+    "batchableCalls": 14271,
+    "projectedTurnlessCalls": 80220,
+    "callsSaved": 11746,
+    "callsSavedPct": 12.8,
+    "estimatedTurnsSaved": 4165,
+    "estimatedTokensSaved": 37077797,
+    "oversizedToolOutputs": 4274,
+    "burstBreakdown": {
+      "searchBursts": 834,
+      "readBursts": 1664,
+      "editVerifyBursts": 27,
+      "checkBursts": 0,
+      "coldStartBursts": 12
+    }
+  }
+}

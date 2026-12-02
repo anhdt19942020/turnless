@@ -1,0 +1,250 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { capOutput } from '../core/budget.js';
+import { execCommand, type ExecResult } from '../core/process.js';
+import { checkCommandSafety, resolveSafePath } from '../core/safety.js';
+import type { McpToolDefinition, ToolCallResult } from '../mcp/server.js';
+
+interface CommandEntryInput {
+  name?: string;
+  command: string;
+  cwd?: string;
+  timeoutSec?: number;
+}
+
+interface ValidatedCommand {
+  index: number;
+  name: string;
+  command: string;
+  resolvedCwd: string;
+  timeoutMs: number;
+}
+
+const MAX_COMMANDS = 12;
+const DEFAULT_CONCURRENCY = 4;
+const MAX_CONCURRENCY = 8;
+const DEFAULT_TIMEOUT_SEC = 60;
+const MIN_TIMEOUT_MS = 50;
+const MAX_TIMEOUT_MS = 300_000;
+const COMPACT_FAILURE_TAIL_LINES = 20;
+
+function errorResult(message: string): ToolCallResult {
+  return {
+    content: [{ type: 'text', text: message }],
+    isError: true,
+  };
+}
+
+function resolveRootCwd(rawCwd: unknown, defaultCwd: string): { ok: true; cwd: string } | { ok: false; error: string } {
+  if (rawCwd === undefined) {
+    const check = resolveSafePath(defaultCwd, '.');
+    if (!check.ok) return { ok: false, error: check.error };
+    if (!fs.existsSync(check.resolved) || !fs.statSync(check.resolved).isDirectory()) {
+      return { ok: false, error: `Workspace cwd is not a directory: ${defaultCwd}` };
+    }
+    return { ok: true, cwd: check.resolved };
+  }
+  if (typeof rawCwd !== 'string' || rawCwd.trim().length === 0) {
+    return { ok: false, error: 'cwd must be a non-empty string' };
+  }
+  const check = resolveSafePath(defaultCwd, rawCwd);
+  if (!check.ok) return { ok: false, error: check.error };
+  if (!fs.existsSync(check.resolved) || !fs.statSync(check.resolved).isDirectory()) {
+    return { ok: false, error: `cwd is not an existing directory: ${rawCwd}` };
+  }
+  return { ok: true, cwd: check.resolved };
+}
+
+function toTimeoutMs(rawSec: unknown, fallbackMs: number): { ok: true; ms: number } | { ok: false; error: string } {
+  if (rawSec === undefined) {
+    return { ok: true, ms: fallbackMs };
+  }
+  if (typeof rawSec !== 'number' || !Number.isFinite(rawSec) || rawSec <= 0) {
+    return { ok: false, error: 'timeoutSec must be a positive number' };
+  }
+  return {
+    ok: true,
+    ms: Math.min(Math.max(Math.round(rawSec * 1000), MIN_TIMEOUT_MS), MAX_TIMEOUT_MS),
+  };
+}
+
+function formatCompactFailure(name: string, res: ExecResult): string {
+  const status = res.timedOut ? `TIMED OUT` : `exit=${res.exitCode ?? 'null'}`;
+  const header = `[FAIL] ${name} (${status}, ${res.durationMs}ms)`;
+  const combined = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join('\n');
+  if (combined.length === 0) return header;
+
+  const lines = combined.split(/\r?\n/);
+  const errorLines = lines.filter((line) => /error|fail|exception|assert|err!|timed out/i.test(line));
+  const tailLines = lines.slice(-COMPACT_FAILURE_TAIL_LINES);
+  const selected = tailLines.length >= lines.length || errorLines.length === 0
+    ? tailLines
+    : [...new Set([...errorLines.slice(-8), ...tailLines.slice(-12)])];
+
+  return `${header}\n${selected.join('\n')}`;
+}
+
+function formatFullEntry(name: string, res: ExecResult): string {
+  const passed = !res.timedOut && res.exitCode === 0;
+  const tag = passed ? 'PASS' : 'FAIL';
+  const meta = passed
+    ? `${res.durationMs}ms`
+    : `${res.timedOut ? 'TIMED OUT' : `exit=${res.exitCode ?? 'null'}`}, ${res.durationMs}ms`;
+  const lines = [`[${tag}] ${name} (${meta})`];
+  if (res.stdout.trim().length > 0) {
+    lines.push(`stdout:\n${res.stdout.trimEnd()}`);
+  }
+  if (res.stderr.trim().length > 0) {
+    lines.push(`stderr:\n${res.stderr.trimEnd()}`);
+  }
+  return lines.join('\n');
+}
+
+export const runChecksTool: McpToolDefinition = {
+  name: 'run_checks',
+  description:
+    'Run 1..12 non-interactive shell commands concurrently with fail-closed safety checks, timeout cleanup, and compact or full output.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      cwd: { type: 'string', description: 'Workspace root directory (defaults to server cwd).' },
+      commands: {
+        type: 'array',
+        minItems: 1,
+        maxItems: MAX_COMMANDS,
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            command: { type: 'string' },
+            cwd: { type: 'string' },
+            timeoutSec: { type: 'number' },
+          },
+          required: ['command'],
+        },
+      },
+      concurrency: { type: 'integer', minimum: 1, maximum: MAX_CONCURRENCY },
+      timeoutSec: { type: 'number' },
+      outputMode: { type: 'string', enum: ['compact', 'full'] },
+      maxChars: { type: 'number' },
+    },
+    required: ['commands'],
+  },
+  async handler(args: Record<string, unknown>, defaultCwd: string): Promise<ToolCallResult> {
+    const rootRes = resolveRootCwd(args.cwd, defaultCwd);
+    if (!rootRes.ok) {
+      return errorResult(rootRes.error);
+    }
+    const rootCwd = rootRes.cwd;
+
+    if (!Array.isArray(args.commands) || args.commands.length === 0 || args.commands.length > MAX_COMMANDS) {
+      return errorResult(`commands must be an array of 1..${MAX_COMMANDS} entries`);
+    }
+
+    if (args.concurrency !== undefined && (typeof args.concurrency !== 'number' || !Number.isFinite(args.concurrency))) {
+      return errorResult('concurrency must be a finite number');
+    }
+    const concurrency = typeof args.concurrency === 'number'
+      ? Math.min(Math.max(Math.floor(args.concurrency), 1), MAX_CONCURRENCY)
+      : DEFAULT_CONCURRENCY;
+
+    const defaultTimeoutRes = toTimeoutMs(args.timeoutSec, DEFAULT_TIMEOUT_SEC * 1000);
+    if (!defaultTimeoutRes.ok) {
+      return errorResult(defaultTimeoutRes.error);
+    }
+
+    const outputMode = args.outputMode ?? 'compact';
+    if (outputMode !== 'compact' && outputMode !== 'full') {
+      return errorResult('outputMode must be "compact" or "full"');
+    }
+
+    const maxChars = typeof args.maxChars === 'number' ? args.maxChars : undefined;
+
+    // Pre-validate ALL command cwds and safety rules BEFORE executing any command
+    const tasks: ValidatedCommand[] = [];
+    for (let i = 0; i < args.commands.length; i++) {
+      const entry = args.commands[i] as CommandEntryInput | null;
+      if (!entry || typeof entry !== 'object' || typeof entry.command !== 'string') {
+        return errorResult(`Invalid command entry at index ${i}`);
+      }
+      if (entry.name !== undefined && typeof entry.name !== 'string') {
+        return errorResult(`Command name at index ${i} must be a string`);
+      }
+
+      const safety = checkCommandSafety(entry.command);
+      if (!safety.allowed) {
+        const label = entry.name?.trim() || `#${i + 1}`;
+        return errorResult(`Blocked unsafe command (${label}, rule=${safety.rule ?? 'unknown'}): ${safety.reason ?? 'disallowed'}`);
+      }
+
+      let resolvedCwd = rootCwd;
+      if (entry.cwd !== undefined) {
+        const cwdCheck = resolveSafePath(rootCwd, entry.cwd);
+        if (!cwdCheck.ok) {
+          return errorResult(cwdCheck.error);
+        }
+        resolvedCwd = cwdCheck.resolved;
+      }
+
+      const cmdTimeoutRes = toTimeoutMs(entry.timeoutSec, defaultTimeoutRes.ms);
+      if (!cmdTimeoutRes.ok) {
+        return errorResult(`Invalid timeoutSec on command #${i + 1}: ${cmdTimeoutRes.error}`);
+      }
+
+      tasks.push({
+        index: i,
+        name: entry.name?.trim() || entry.command,
+        command: entry.command,
+        resolvedCwd,
+        timeoutMs: cmdTimeoutRes.ms,
+      });
+    }
+
+    // Bounded worker-pool concurrency
+    const results: ExecResult[] = new Array(tasks.length);
+    let nextIdx = 0;
+    const wallStart = Date.now();
+
+    const worker = async (): Promise<void> => {
+      while (nextIdx < tasks.length) {
+        const currentIdx = nextIdx++;
+        const task = tasks[currentIdx]!;
+        results[currentIdx] = await execCommand(task.command, {
+          cwd: task.resolvedCwd,
+          timeoutMs: task.timeoutMs,
+        });
+      }
+    };
+
+    const workerCount = Math.min(concurrency, tasks.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    const wallMs = Date.now() - wallStart;
+
+    let passedCount = 0;
+    const formatted: string[] = [];
+
+    for (let i = 0; i < tasks.length; i++) {
+      const task = tasks[i]!;
+      const res = results[i]!;
+      const passed = !res.timedOut && res.exitCode === 0;
+      if (passed) passedCount++;
+
+      if (outputMode === 'full') {
+        formatted.push(formatFullEntry(task.name, res));
+      } else if (passed) {
+        formatted.push(`[PASS] ${task.name} (${res.durationMs}ms)`);
+      } else {
+        formatted.push(formatCompactFailure(task.name, res));
+      }
+    }
+
+    const failedCount = tasks.length - passedCount;
+    const summary = `Checks: ${passedCount}/${tasks.length} passed (${failedCount} failed, ${wallMs}ms wall)\n${formatted.join('\n')}`;
+    const capped = capOutput(summary, maxChars);
+
+    return {
+      content: [{ type: 'text', text: capped.text }],
+      isError: failedCount > 0,
+    };
+  },
+};

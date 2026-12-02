@@ -1,0 +1,51 @@
+{
+  "name": "turnless",
+  "version": "0.1.0",
+  "description": "Fewer turns, fewer tokens for Claude Code, Cursor & OMP",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "turnless": "./dist/cli.mjs"
+  },
+  "files": [
+    "dist",
+    "claude-plugin",
+    "README.md",
+    "README.vi.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "verify": "npm run typecheck && npm run build && npm test",
+    "bench:offline": "node scripts/run-bench.mjs offline",
+    "bench:live": "node scripts/run-bench.mjs live"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anhdt19942020/turnless.git"
+  },
+  "bugs": {
+    "url": "https://github.com/anhdt19942020/turnless/issues"
+  },
+  "homepage": "https://github.com/anhdt19942020/turnless#readme",
+  "keywords": [
+    "mcp",
+    "claude-code",
+    "cursor",
+    "omp",
+    "ai-agents",
+    "token-optimization"
+  ]
+}

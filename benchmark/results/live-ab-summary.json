@@ -1,0 +1,194 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-02T11:56:12.740Z",
+  "tasksRun": 6,
+  "summary": {
+    "controlPassed": 6,
+    "turnlessPassed": 6,
+    "totalControlTurns": 37,
+    "totalTurnlessTurns": 33,
+    "turnsSaved": 4,
+    "turnsSavedPct": 10.8,
+    "totalControlDurationMs": 121685,
+    "totalTurnlessDurationMs": 132326,
+    "durationSavedMs": -10641,
+    "totalControlCostUsd": 8.019036,
+    "totalTurnlessCostUsd": 8.0899,
+    "costSavedUsd": -0.070864,
+    "costSavedPct": -0.9,
+    "totalControlTokens": {
+      "inputTokens": 33,
+      "outputTokens": 8564,
+      "cacheReadInputTokens": 1067379
+    },
+    "totalTurnlessTokens": {
+      "inputTokens": 37,
+      "outputTokens": 9242,
+      "cacheReadInputTokens": 1256666
+    }
+  },
+  "tasks": [
+    {
+      "taskId": "t1-symbol-audit",
+      "control": {
+        "passed": true,
+        "numTurns": 7,
+        "durationMs": 17040,
+        "totalCostUsd": 1.327819,
+        "inputTokens": 6,
+        "outputTokens": 1281,
+        "cacheReadInputTokens": 191297
+      },
+      "turnless": {
+        "passed": true,
+        "numTurns": 4,
+        "durationMs": 21995,
+        "totalCostUsd": 1.308112,
+        "inputTokens": 8,
+        "outputTokens": 1203,
+        "cacheReadInputTokens": 283242
+      },
+      "delta": {
+        "turnsSaved": 3,
+        "turnsSavedPct": 42.9,
+        "durationSavedMs": -4955,
+        "costSavedUsd": 0.019707
+      }
+    },
+    {
+      "taskId": "t2-cross-file-rename",
+      "control": {
+        "passed": true,
+        "numTurns": 3,
+        "durationMs": 13874,
+        "totalCostUsd": 1.228285,
+        "inputTokens": 6,
+        "outputTokens": 506,
+        "cacheReadInputTokens": 191107
+      },
+      "turnless": {
+        "passed": true,
+        "numTurns": 3,
+        "durationMs": 13951,
+        "totalCostUsd": 1.241949,
+        "inputTokens": 6,
+        "outputTokens": 555,
+        "cacheReadInputTokens": 192346
+      },
+      "delta": {
+        "turnsSaved": 0,
+        "turnsSavedPct": 0,
+        "durationSavedMs": -77,
+        "costSavedUsd": -0.013664
+      }
+    },
+    {
+      "taskId": "t3-bugfix-and-verify",
+      "control": {
+        "passed": true,
+        "numTurns": 5,
+        "durationMs": 19659,
+        "totalCostUsd": 1.347116,
+        "inputTokens": 6,
+        "outputTokens": 930,
+        "cacheReadInputTokens": 193098
+      },
+      "turnless": {
+        "passed": true,
+        "numTurns": 7,
+        "durationMs": 24265,
+        "totalCostUsd": 1.387192,
+        "inputTokens": 6,
+        "outputTokens": 1341,
+        "cacheReadInputTokens": 197361
+      },
+      "delta": {
+        "turnsSaved": -2,
+        "turnsSavedPct": -40,
+        "durationSavedMs": -4606,
+        "costSavedUsd": -0.040076
+      }
+    },
+    {
+      "taskId": "t4-multi-check-triage",
+      "control": {
+        "passed": true,
+        "numTurns": 5,
+        "durationMs": 18985,
+        "totalCostUsd": 1.240205,
+        "inputTokens": 6,
+        "outputTokens": 766,
+        "cacheReadInputTokens": 191823
+      },
+      "turnless": {
+        "passed": true,
+        "numTurns": 3,
+        "durationMs": 15849,
+        "totalCostUsd": 1.255153,
+        "inputTokens": 6,
+        "outputTokens": 848,
+        "cacheReadInputTokens": 192246
+      },
+      "delta": {
+        "turnsSaved": 2,
+        "turnsSavedPct": 40,
+        "durationSavedMs": 3136,
+        "costSavedUsd": -0.014948
+      }
+    },
+    {
+      "taskId": "t5-add-feature-endpoint",
+      "control": {
+        "passed": true,
+        "numTurns": 12,
+        "durationMs": 37375,
+        "totalCostUsd": 1.565058,
+        "inputTokens": 5,
+        "outputTokens": 3831,
+        "cacheReadInputTokens": 196729
+      },
+      "turnless": {
+        "passed": true,
+        "numTurns": 12,
+        "durationMs": 40310,
+        "totalCostUsd": 1.584588,
+        "inputTokens": 5,
+        "outputTokens": 4029,
+        "cacheReadInputTokens": 198060
+      },
+      "delta": {
+        "turnsSaved": 0,
+        "turnsSavedPct": 0,
+        "durationSavedMs": -2935,
+        "costSavedUsd": -0.01953
+      }
+    },
+    {
+      "taskId": "t6-config-and-git-inspect",
+      "control": {
+        "passed": true,
+        "numTurns": 5,
+        "durationMs": 14752,
+        "totalCostUsd": 1.310553,
+        "inputTokens": 4,
+        "outputTokens": 1250,
+        "cacheReadInputTokens": 103325
+      },
+      "turnless": {
+        "passed": true,
+        "numTurns": 4,
+        "durationMs": 15956,
+        "totalCostUsd": 1.312906,
+        "inputTokens": 6,
+        "outputTokens": 1266,
+        "cacheReadInputTokens": 193411
+      },
+      "delta": {
+        "turnsSaved": 1,
+        "turnsSavedPct": 20,
+        "durationSavedMs": -1204,
+        "costSavedUsd": -0.002353
+      }
+    }
+  ]
+}

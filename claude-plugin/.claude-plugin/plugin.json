@@ -1,0 +1,9 @@
+{
+  "name": "turnless",
+  "version": "0.1.0",
+  "description": "Fewer turns, fewer tokens for Claude Code, Cursor & OMP",
+  "author": {
+    "name": "turnless"
+  },
+  "license": "MIT"
+}

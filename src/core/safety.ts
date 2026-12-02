@@ -1,0 +1,453 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface SafePathSuccess {
+  ok: true;
+  resolved: string;
+  relative: string;
+}
+
+export interface SafePathFailure {
+  ok: false;
+  error: string;
+}
+
+export type SafePathResult = SafePathSuccess | SafePathFailure;
+
+export interface CommandSafetyResult {
+  allowed: boolean;
+  rule?: string;
+  reason?: string;
+}
+
+export interface GitArgsValidation {
+  ok: boolean;
+  args?: string[];
+  error?: string;
+}
+
+const IS_WINDOWS = process.platform === 'win32';
+
+function normalizeForCompare(p: string): string {
+  const normalized = path.resolve(p);
+  return IS_WINDOWS ? normalized.toLowerCase() : normalized;
+}
+
+function isInsideBoundary(rootReal: string, candidate: string): boolean {
+  const rootCmp = normalizeForCompare(rootReal);
+  const candCmp = normalizeForCompare(candidate);
+  const rel = path.relative(rootCmp, candCmp);
+  if (rel === '') return true;
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  return true;
+}
+
+function resolveWithDeepestExistingAncestor(targetPath: string): string {
+  let current = path.resolve(targetPath);
+  const tailSegments: string[] = [];
+
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    tailSegments.unshift(path.basename(current));
+    current = parent;
+  }
+
+  const realBase = fs.existsSync(current) ? fs.realpathSync(current) : current;
+  return tailSegments.length > 0 ? path.join(realBase, ...tailSegments) : realBase;
+}
+
+/**
+ * Resolve a user-supplied path and guarantee it stays within `cwd`,
+ * resolving symlinks/junctions on the deepest existing ancestor.
+ */
+export function resolveSafePath(cwd: string, targetPath: string): SafePathResult {
+  if (typeof targetPath !== 'string' || targetPath.length === 0) {
+    return { ok: false, error: 'Path must be a non-empty string' };
+  }
+  if (targetPath.includes('\0') || cwd.includes('\0')) {
+    return { ok: false, error: 'Path contains null byte' };
+  }
+
+  let cwdReal: string;
+  try {
+    cwdReal = fs.realpathSync(path.resolve(cwd));
+  } catch {
+    return { ok: false, error: `Workspace cwd does not exist: ${cwd}` };
+  }
+
+  if (IS_WINDOWS && targetPath.startsWith('\\\\') && !cwdReal.startsWith('\\\\')) {
+    return { ok: false, error: `UNC path is outside workspace: ${targetPath}` };
+  }
+
+  const lexical = path.isAbsolute(targetPath)
+    ? path.resolve(targetPath)
+    : path.resolve(cwdReal, targetPath);
+
+  if (!isInsideBoundary(cwdReal, lexical)) {
+    return { ok: false, error: `Path escapes workspace boundary: ${targetPath}` };
+  }
+
+  let resolvedReal: string;
+  try {
+    resolvedReal = resolveWithDeepestExistingAncestor(lexical);
+  } catch (err) {
+    return { ok: false, error: `Failed to resolve path ${targetPath}: ${(err as Error).message}` };
+  }
+
+  if (!isInsideBoundary(cwdReal, resolvedReal)) {
+    return { ok: false, error: `Symlink/junction resolves outside workspace: ${targetPath}` };
+  }
+
+  const rel = path.relative(cwdReal, resolvedReal) || '.';
+  return { ok: true, resolved: resolvedReal, relative: rel.replace(/\\/g, '/') };
+}
+
+interface DenyRule {
+  id: string;
+  pattern: RegExp;
+  reason: string;
+}
+
+const DB_DESTRUCTIVE_PATTERN = new RegExp(
+  [
+    '\\b(?:DROP\\s+(?:DATABASE|SCHEMA|TABLE)',
+    'TRUNCATE\\s+TABLE',
+    'migrate:' + 'fresh',
+    'db:' + 'wipe)\\b',
+  ].join('|'),
+  'i',
+);
+
+const DEFAULT_DENY_RULES: DenyRule[] = [
+  {
+    id: 'fs-wipe-unix',
+    pattern: /(?:^|[;&|(\n\s])rm\b(?=[^\n;&|]*(?:\s-[a-z]*r|\s--recursive))(?=[^\n;&|]*(?:\s-[a-z]*f|\s--force))/i,
+    reason: 'Recursive forced deletion via rm is blocked by default',
+  },
+  {
+    id: 'fs-wipe-win',
+    pattern: /(?:^|[;&|(\s])(?:del|erase)\b[^\n]*\/[sq]\b|(?:^|[;&|(\s])(?:rd|rmdir)\b[^\n]*\/s\b|\bRemove-Item\b[^\n]*-Recurse\b[^\n]*-Force\b/i,
+    reason: 'Recursive/quiet Windows deletion is blocked by default',
+  },
+  {
+    id: 'disk-format',
+    pattern: /(?:^|[;&|(\s])(?:mkfs(?:\.[a-z0-9]+)?|wipefs|shred|diskpart)\b|(?:^|[;&|(\s])format\s+[a-z]:|\bdd\b[^\n]*\bof=\/dev\//i,
+    reason: 'Disk formatting and raw device writes are blocked',
+  },
+  {
+    id: 'privilege-escalation',
+    pattern: /(?:^|[;&|(\s])(?:sudo|doas|runas)\b|(?:^|[;&|(\s])su(?:\s+-|\s+root)?(?:\s|$)/i,
+    reason: 'Privilege escalation commands are blocked',
+  },
+  {
+    id: 'perm-unsafe',
+    pattern: /\bchmod\s+(?:-R\s+)?0?777\b|\bchown\s+-R\s+root\b/i,
+    reason: 'Blanket world-writable permissions or root chown are blocked',
+  },
+  {
+    id: 'system-power',
+    pattern: /(?:^|[;&|(\s])(?:shutdown|reboot|halt|poweroff|init\s+[06])\b|\btaskkill\b[^\n]*\/f\b|\bkill\s+-9\s+(?:-1|1)\b/i,
+    reason: 'System power/init or forced process termination commands are blocked',
+  },
+  {
+    id: 'git-destructive-or-outward',
+    pattern: /\bgit(?:\s+(?:-[Cc]\s+[^\s;&|]+|--(?:git-dir|work-tree|exec-path|namespace|super-prefix|config-env)(?:=[^\s;&|]+|\s+[^\s;&|]+)|--(?:no-pager|bare|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-replace-objects|no-optional-locks|paginate)))*\s+(?:push|reset\s+--hard|clean\s+-[a-z]*f[a-z]*|branch\s+-D|reflog\s+expire|gc\s+--prune=now)\b/i,
+    reason: 'Outward git push and destructive git history/clean operations are blocked',
+  },
+  {
+    id: 'pkg-repo-destructive',
+    pattern: /\b(?:gh\s+repo\s+delete|npm\s+(?:publish|unpublish))\b/i,
+    reason: 'Outward package publish or repository deletion is blocked',
+  },
+  {
+    id: 'pipe-to-shell',
+    pattern: /\b(?:curl|wget)\b[^\n|]*\|\s*(?:env\s+)?(?:(?:\/[^\s|;&]+)*\/)?(?:sh|bash|zsh|dash|ksh|pwsh|powershell)\b|\b(?:iwr|Invoke-WebRequest|irm|Invoke-RestMethod)\b[^\n|]*\|\s*(?:iex|Invoke-Expression)\b/i,
+    reason: 'Piping remote downloads directly into a shell is blocked',
+  },
+  {
+    id: 'eval-exec',
+    pattern: /(?:^|[;&|(\n\s])(?:Invoke-Expression|iex)\b|(?:^|[;&|(\n]\s*)eval\s+/i,
+    reason: 'Dynamic shell eval / Invoke-Expression is blocked',
+  },
+  {
+    id: 'db-destructive',
+    pattern: DB_DESTRUCTIVE_PATTERN,
+    reason: 'Destructive database statements are blocked',
+  },
+  {
+    id: 'fork-bomb',
+    pattern: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
+    reason: 'Fork bomb pattern is blocked',
+  },
+];
+
+/**
+ * Fail-closed command safety check for `run_checks` and `apply_edits.verify`.
+ */
+export function checkCommandSafety(command: string): CommandSafetyResult {
+  if (typeof command !== 'string' || command.trim().length === 0) {
+    return { allowed: false, rule: 'empty-command', reason: 'Command must be a non-empty string' };
+  }
+  if (command.includes('\0')) {
+    return { allowed: false, rule: 'null-byte', reason: 'Command contains null byte' };
+  }
+
+  for (const rule of DEFAULT_DENY_RULES) {
+    if (rule.pattern.test(command)) {
+      return { allowed: false, rule: rule.id, reason: rule.reason };
+    }
+  }
+
+  const extraDeny = process.env.TURNLESS_EXTRA_DENY;
+  if (extraDeny && extraDeny.trim().length > 0) {
+    const patterns = extraDeny.split(/\r?\n|;;/).map((p) => p.trim()).filter(Boolean);
+    for (const pat of patterns) {
+      let regex: RegExp;
+      try {
+        regex = new RegExp(pat, 'i');
+      } catch {
+        return {
+          allowed: false,
+          rule: 'invalid-extra-deny',
+          reason: 'Invalid regex in TURNLESS_EXTRA_DENY; failing closed',
+        };
+      }
+      if (regex.test(command)) {
+        return {
+          allowed: false,
+          rule: 'custom-extra-deny',
+          reason: `Command matched TURNLESS_EXTRA_DENY pattern: ${pat}`,
+        };
+      }
+    }
+  }
+
+  return { allowed: true };
+}
+
+const SHELL_META_RE = /[;&|`$><\r\n]/;
+
+function tokenizeArgs(raw: string): { ok: true; args: string[] } | { ok: false; error: string } {
+  const args: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  let hasToken = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === '\\' && quote === '"' && i + 1 < raw.length) {
+        current += raw[++i];
+      } else {
+        current += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+
+    if (SHELL_META_RE.test(ch)) {
+      return { ok: false, error: `Shell metacharacter "${ch}" is not allowed in git query` };
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        args.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+
+    current += ch;
+    hasToken = true;
+  }
+
+  if (quote) {
+    return { ok: false, error: 'Unterminated quote in git query' };
+  }
+  if (hasToken) {
+    args.push(current);
+  }
+  return { ok: true, args };
+}
+
+const ALLOWED_GIT_SUBCOMMANDS = new Set([
+  'status',
+  'diff',
+  'log',
+  'show',
+  'branch',
+  'rev-parse',
+  'ls-files',
+  'blame',
+  'shortlog',
+  'describe',
+  'tag',
+  'stash',
+  'grep',
+]);
+
+const DISALLOWED_GIT_FLAGS = new Set([
+  '-d',
+  '-D',
+  '-f',
+  '--force',
+  '--delete',
+  '-m',
+  '-M',
+  '--move',
+  '--copy',
+  '-c',
+  '-C',
+  '--config-env',
+  '--git-dir',
+  '--work-tree',
+  '--exec-path',
+  '--exec',
+  '--output',
+  '--ext-diff',
+  '--textconv',
+  '--upload-pack',
+  '--receive-pack',
+  '--edit',
+  '-e',
+  '--no-index',
+  '--unset-upstream',
+  '--set-upstream-to',
+  '--edit-description',
+]);
+
+function expandFlagTokens(arg: string): string[] {
+  const flagName = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
+  if (/^-[a-zA-Z]{2,}$/.test(flagName)) {
+    return flagName.slice(1).split('').map((ch) => `-${ch}`);
+  }
+  return [flagName];
+}
+
+const ALLOWED_TAG_FLAGS = new Set([
+  '-l',
+  '--list',
+  '-v',
+  '--verify',
+  '--contains',
+  '--no-contains',
+  '--points-at',
+  '--merged',
+  '--no-merged',
+  '-n',
+  '--sort',
+  '--format',
+  '--color',
+  '--no-color',
+  '-i',
+  '--ignore-case',
+]);
+
+const ALLOWED_BRANCH_FLAGS = new Set([
+  '-l',
+  '--list',
+  '-a',
+  '--all',
+  '-r',
+  '--remotes',
+  '-v',
+  '--verbose',
+  '--show-current',
+  '--contains',
+  '--no-contains',
+  '--merged',
+  '--no-merged',
+  '--points-at',
+  '--sort',
+  '--format',
+  '--color',
+  '--no-color',
+  '--abbrev',
+  '--no-abbrev',
+  '-i',
+  '--ignore-case',
+]);
+
+/**
+ * Validate arguments for read-only `batch_search(type: "git")` queries.
+ */
+export function validateReadOnlyGitArgs(rawArgs: string): GitArgsValidation {
+  const tokenized = tokenizeArgs(rawArgs.trim());
+  if (!tokenized.ok) {
+    return { ok: false, error: tokenized.error };
+  }
+
+  const args = tokenized.args;
+  if (args.length === 0) {
+    return { ok: false, error: 'Git query must specify a read-only subcommand (e.g. "status --short")' };
+  }
+
+  const subcommand = args[0]!;
+  if (!ALLOWED_GIT_SUBCOMMANDS.has(subcommand)) {
+    return { ok: false, error: `Git subcommand "${subcommand}" is not in the read-only allowlist` };
+  }
+
+  for (const arg of args) {
+    for (const token of expandFlagTokens(arg)) {
+      if (DISALLOWED_GIT_FLAGS.has(token)) {
+        return { ok: false, error: `Disallowed git flag: ${token}` };
+      }
+      if (token.startsWith('--output') || token.startsWith('--exec')) {
+        return { ok: false, error: `Disallowed git flag: ${token}` };
+      }
+    }
+  }
+
+  if (subcommand === 'stash') {
+    const stashSub = args[1];
+    if (stashSub !== 'list' && stashSub !== 'show') {
+      return { ok: false, error: 'Only "stash list" and "stash show" are allowed' };
+    }
+  }
+
+  if (subcommand === 'tag') {
+    const rest = args.slice(1);
+    for (const arg of rest) {
+      if (!arg.startsWith('-')) continue;
+      for (const token of expandFlagTokens(arg)) {
+        if (!ALLOWED_TAG_FLAGS.has(token)) {
+          return { ok: false, error: `Disallowed git tag flag: ${token}` };
+        }
+      }
+    }
+    const positionals = rest.filter((a) => !a.startsWith('-'));
+    const hasListOrVerify = rest.some((a) => a === '-l' || a === '--list' || a === '-v' || a === '--verify');
+    if (positionals.length > 0 && !hasListOrVerify) {
+      return { ok: false, error: 'Creating or modifying git tags is not allowed; pass --list or --verify to filter tags' };
+    }
+  }
+
+  if (subcommand === 'branch') {
+    const rest = args.slice(1);
+    for (const arg of rest) {
+      if (!arg.startsWith('-')) continue;
+      for (const token of expandFlagTokens(arg)) {
+        if (!ALLOWED_BRANCH_FLAGS.has(token)) {
+          return { ok: false, error: `Disallowed git branch flag: ${token}` };
+        }
+      }
+    }
+    const positionals = rest.filter((a) => !a.startsWith('-'));
+    const hasListFlag = rest.some((a) => a === '-l' || a === '--list');
+    if (positionals.length > 0 && !hasListFlag) {
+      return { ok: false, error: 'Creating git branches is not allowed; pass --list or omit branch names' };
+    }
+  }
+
+  return { ok: true, args };
+}
