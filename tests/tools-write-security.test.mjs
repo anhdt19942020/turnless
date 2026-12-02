@@ -336,6 +336,33 @@ describe('apply_edits tool', () => {
       assert.match(safeVerify.content[0].text, /Verify \[PASS\]/);
       assert.equal(fs.readFileSync(f1, 'utf8'), 'v2\n');
 
+      // single-file shorthand + file_path/old_string/new_string aliases
+      const aliasRes = await applyEditsTool.handler(
+        {
+          file_path: 'file.txt',
+          old_string: 'v2',
+          new_string: 'v3',
+        },
+        ws,
+      );
+      assert.equal(aliasRes.isError, false);
+      assert.equal(fs.readFileSync(f1, 'utf8'), 'v3\n');
+
+      // fail closed when both create and inline target/old_string are supplied
+      const conflictCreateHunk = await applyEditsTool.handler(
+        {
+          path: 'file.txt',
+          create: 'overwrite-attempt\n',
+          overwrite: true,
+          target: 'v3',
+          replacement: 'v4',
+        },
+        ws,
+      );
+      assert.equal(conflictCreateHunk.isError, true);
+      assert.match(conflictCreateHunk.content[0].text, /exactly one of create or hunks/);
+      assert.equal(fs.readFileSync(f1, 'utf8'), 'v3\n');
+
       const externalWs = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-ext-apply-'));
       try {
         const extTarget = path.join(externalWs, 'escaped.txt');
@@ -435,6 +462,20 @@ describe('run_checks tool', () => {
       assert.match(timeoutRes.content[0].text, /\[FAIL\] slow \(TIMED OUT/);
       assert.match(timeoutRes.content[0].text, /\[FAIL\] fail \(exit=2/);
       assert.match(timeoutRes.content[0].text, /boom-error/);
+
+      const strChecks = await runChecksTool.handler(
+        { commands: ['node -e "process.exit(0)"'] },
+        ws,
+      );
+      assert.equal(strChecks.isError, false);
+      assert.match(strChecks.content[0].text, /\[PASS\]/);
+
+      const singleCheck = await runChecksTool.handler(
+        { command: 'node -e "process.exit(0)"' },
+        ws,
+      );
+      assert.equal(singleCheck.isError, false);
+      assert.match(singleCheck.content[0].text, /1\/1 passed/);
 
       const externalWs = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-ext-checks-'));
       try {

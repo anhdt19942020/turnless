@@ -46,6 +46,48 @@ function parseSpecString(spec: string): { ok: true; req: FileRangeRequest } | { 
   return { ok: true, req: { path: filePath, ranges } };
 }
 
+function parseRangeList(
+  rawRanges: unknown,
+  label: string,
+): { ok: true; ranges: Array<[number, number]> } | { ok: false; error: string } {
+  if (!Array.isArray(rawRanges) || rawRanges.length === 0) {
+    return { ok: false, error: `${label} must be a non-empty array of [start, end]` };
+  }
+  if (rawRanges.length > MAX_RANGES_PER_FILE) {
+    return { ok: false, error: `${label} exceeds max ${MAX_RANGES_PER_FILE} ranges` };
+  }
+
+  const ranges: Array<[number, number]> = [];
+  for (let r = 0; r < rawRanges.length; r++) {
+    const pair = rawRanges[r];
+    if (
+      Array.isArray(pair) &&
+      pair.length === 2 &&
+      typeof pair[0] === 'number' &&
+      typeof pair[1] === 'number' &&
+      Number.isFinite(pair[0]) &&
+      Number.isFinite(pair[1])
+    ) {
+      ranges.push([Math.floor(pair[0]), Math.floor(pair[1])]);
+      continue;
+    }
+
+    if (pair && typeof pair === 'object' && !Array.isArray(pair)) {
+      const obj = pair as Record<string, unknown>;
+      const s = obj.start ?? obj.startLine;
+      const e = obj.end ?? obj.endLine;
+      if (typeof s === 'number' && typeof e === 'number' && Number.isFinite(s) && Number.isFinite(e)) {
+        ranges.push([Math.floor(s), Math.floor(e)]);
+        continue;
+      }
+    }
+
+    return { ok: false, error: `${label}[${r}] must be [startLine, endLine]` };
+  }
+
+  return { ok: true, ranges };
+}
+
 function normalizeRequests(args: Record<string, unknown>): {
   ok: true;
   requests: FileRangeRequest[];
@@ -68,55 +110,67 @@ function normalizeRequests(args: Record<string, unknown>): {
       if (typeof obj.path !== 'string' || obj.path.trim().length === 0) {
         return { ok: false, error: `files[${i}].path must be a non-empty string` };
       }
-      if (!Array.isArray(obj.ranges) || obj.ranges.length === 0) {
-        return { ok: false, error: `files[${i}].ranges must be a non-empty array of [start, end]` };
+      const parsedRanges = parseRangeList(obj.ranges, `files[${i}].ranges`);
+      if (!parsedRanges.ok) {
+        return { ok: false, error: parsedRanges.error };
       }
-      if (obj.ranges.length > MAX_RANGES_PER_FILE) {
-        return { ok: false, error: `files[${i}].ranges exceeds max ${MAX_RANGES_PER_FILE} ranges` };
-      }
-
-      const ranges: Array<[number, number]> = [];
-      for (let r = 0; r < obj.ranges.length; r++) {
-        const pair = obj.ranges[r];
-        if (
-          !Array.isArray(pair) ||
-          pair.length !== 2 ||
-          typeof pair[0] !== 'number' ||
-          typeof pair[1] !== 'number' ||
-          !Number.isFinite(pair[0]) ||
-          !Number.isFinite(pair[1])
-        ) {
-          return { ok: false, error: `files[${i}].ranges[${r}] must be [startLine, endLine]` };
-        }
-        ranges.push([Math.floor(pair[0]), Math.floor(pair[1])]);
-      }
-
-      requests.push({ path: obj.path, ranges });
+      requests.push({ path: obj.path, ranges: parsedRanges.ranges });
     }
   }
 
-  if (args.specs !== undefined) {
-    if (!Array.isArray(args.specs)) {
-      return { ok: false, error: 'specs must be an array of "path:start-end" strings' };
+  const rawSpecs: unknown[] = [];
+  if (typeof args.specs === 'string') {
+    rawSpecs.push(args.specs);
+  } else if (Array.isArray(args.specs)) {
+    rawSpecs.push(...args.specs);
+  } else if (args.specs !== undefined) {
+    return { ok: false, error: 'specs must be an array of "path:start-end" strings' };
+  }
+  if (typeof args.spec === 'string') {
+    rawSpecs.push(args.spec);
+  } else if (args.spec !== undefined) {
+    return { ok: false, error: 'spec must be a "path:start-end" string' };
+  }
+
+  for (let i = 0; i < rawSpecs.length; i++) {
+    const rawSpec = rawSpecs[i];
+    if (typeof rawSpec !== 'string') {
+      return { ok: false, error: `specs[${i}] must be a string` };
     }
-    for (let i = 0; i < args.specs.length; i++) {
-      const rawSpec = args.specs[i];
-      if (typeof rawSpec !== 'string') {
-        return { ok: false, error: `specs[${i}] must be a string` };
+    const parsed = parseSpecString(rawSpec);
+    if (!parsed.ok) {
+      return { ok: false, error: parsed.error };
+    }
+    if (parsed.req.ranges.length > MAX_RANGES_PER_FILE) {
+      return { ok: false, error: `specs[${i}] exceeds max ${MAX_RANGES_PER_FILE} ranges` };
+    }
+    requests.push(parsed.req);
+  }
+
+  if (args.path !== undefined) {
+    if (typeof args.path !== 'string' || args.path.trim().length === 0) {
+      return { ok: false, error: 'path must be a non-empty string' };
+    }
+    if (args.ranges !== undefined) {
+      const parsedRanges = parseRangeList(args.ranges, 'ranges');
+      if (!parsedRanges.ok) {
+        return { ok: false, error: parsedRanges.error };
       }
-      const parsed = parseSpecString(rawSpec);
-      if (!parsed.ok) {
-        return { ok: false, error: parsed.error };
+      requests.push({ path: args.path, ranges: parsedRanges.ranges });
+    } else if (args.startLine !== undefined || args.endLine !== undefined) {
+      const start = args.startLine ?? 1;
+      const end = args.endLine ?? start;
+      if (typeof start !== 'number' || typeof end !== 'number' || !Number.isFinite(start) || !Number.isFinite(end)) {
+        return { ok: false, error: 'startLine and endLine must be numbers' };
       }
-      if (parsed.req.ranges.length > MAX_RANGES_PER_FILE) {
-        return { ok: false, error: `specs[${i}] exceeds max ${MAX_RANGES_PER_FILE} ranges` };
-      }
-      requests.push(parsed.req);
+      requests.push({ path: args.path, ranges: [[Math.floor(start), Math.floor(end)]] });
+    } else {
+      return { ok: false, error: 'Provide ranges or startLine/endLine when using path' };
     }
   }
 
   if (requests.length === 0) {
-    return { ok: false, error: 'Provide at least one entry in files or specs' };
+    return { ok: false, error: 'Provide files, specs/spec, or path with ranges/startLine/endLine' };
   }
   if (requests.length > MAX_FILE_REQUESTS) {
     return { ok: false, error: `Too many file requests (${requests.length}); max is ${MAX_FILE_REQUESTS}` };
@@ -183,7 +237,6 @@ export const readRangesTool: McpToolDefinition = {
             },
           },
           required: ['path', 'ranges'],
-          additionalProperties: false,
         },
       },
       specs: {
@@ -192,9 +245,21 @@ export const readRangesTool: McpToolDefinition = {
         items: { type: 'string' },
         description: 'Shorthand specs such as "src/a.ts:1-20,50-80"',
       },
+      spec: { type: 'string', description: 'Single spec shorthand such as "src/a.ts:1-20"' },
+      path: { type: 'string', description: 'Single-file path shorthand (pair with ranges or startLine/endLine)' },
+      ranges: {
+        type: 'array',
+        items: {
+          type: 'array',
+          minItems: 2,
+          maxItems: 2,
+          items: { type: 'number' },
+        },
+      },
+      startLine: { type: 'number' },
+      endLine: { type: 'number' },
       maxChars: { type: 'number', description: 'Optional character budget (200..32000, default 8000)' },
     },
-    additionalProperties: false,
   },
 
   async handler(args: Record<string, unknown>, defaultCwd: string): Promise<ToolCallResult> {

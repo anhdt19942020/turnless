@@ -331,6 +331,22 @@ describe('batch_search tool', () => {
     assert.equal(tooMany.isError, true);
     assert.match(textOf(tooMany), /1\.\.20/);
   });
+
+  it('supports top-level single-query shorthand and default type text', async () => {
+    const singleRes = await batchSearchTool.handler(
+      { pattern: 'TOKEN_UPPER' },
+      workspaceDir,
+    );
+    assert.equal(singleRes.isError, undefined);
+    assert.match(textOf(singleRes), /src\/notes\.txt:2: target TOKEN_UPPER here/);
+
+    const defaultTypeRes = await batchSearchTool.handler(
+      { queries: [{ pattern: 'TOKEN_UPPER', outputMode: 'files_with_matches' }] },
+      workspaceDir,
+    );
+    assert.equal(defaultTypeRes.isError, undefined);
+    assert.match(textOf(defaultTypeRes), /src\/notes\.txt/);
+  });
 });
 
 describe('outline tool', () => {
@@ -396,6 +412,12 @@ describe('outline tool', () => {
     const emptyPaths = await outlineTool.handler({ paths: [] }, workspaceDir);
     assert.equal(emptyPaths.isError, true);
   });
+
+  it('supports single-file path shorthand', async () => {
+    const res = await outlineTool.handler({ path: 'src/sample.ts' }, workspaceDir);
+    assert.equal(res.isError, undefined);
+    assert.match(textOf(res), /class AccountService \[19-30\]/);
+  });
 });
 
 describe('read_ranges tool', () => {
@@ -453,5 +475,21 @@ describe('read_ranges tool', () => {
     );
     assert.equal(traversal.isError, true);
     assert.match(textOf(traversal), /escapes workspace boundary/i);
+  });
+
+  it('supports single-spec and path/startLine/endLine shorthands', async () => {
+    const specRes = await readRangesTool.handler(
+      { spec: 'src/sample.ts:1-4' },
+      workspaceDir,
+    );
+    assert.equal(specRes.isError, undefined);
+    assert.match(textOf(specRes), /1 \| export interface UserProfile \{/);
+
+    const lineRes = await readRangesTool.handler(
+      { path: 'src/sample.ts', startLine: 13, endLine: 17 },
+      workspaceDir,
+    );
+    assert.equal(lineRes.isError, undefined);
+    assert.match(textOf(lineRes), /15 \| export const makeGreeting/);
   });
 });
