@@ -921,6 +921,10 @@ export const outlineTool: McpToolDefinition = {
     }
     const targetCwd = safeCwd.resolved;
 
+    if (args.paths !== undefined && !Array.isArray(args.paths) && typeof args.paths !== 'string') {
+      return { content: [{ type: 'text', text: 'paths must be an array of strings or a string' }], isError: true };
+    }
+
     let rawPaths: unknown[] | null = null;
     if (Array.isArray(args.paths)) {
       rawPaths = args.paths;

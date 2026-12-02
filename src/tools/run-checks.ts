@@ -143,6 +143,10 @@ export const runChecksTool: McpToolDefinition = {
     }
     const rootCwd = rootRes.cwd;
 
+    if (args.commands !== undefined && !Array.isArray(args.commands)) {
+      return errorResult('commands must be an array');
+    }
+
     let rawCommands: unknown[] | null = null;
     if (Array.isArray(args.commands)) {
       rawCommands = args.commands;

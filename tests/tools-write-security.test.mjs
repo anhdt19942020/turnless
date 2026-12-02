@@ -348,6 +348,21 @@ describe('apply_edits tool', () => {
       assert.equal(aliasRes.isError, false);
       assert.equal(fs.readFileSync(f1, 'utf8'), 'v3\n');
 
+      // fail closed when both create and inline target/old_string are supplied
+      const conflictCreateHunk = await applyEditsTool.handler(
+        {
+          path: 'file.txt',
+          create: 'overwrite-attempt\n',
+          overwrite: true,
+          target: 'v3',
+          replacement: 'v4',
+        },
+        ws,
+      );
+      assert.equal(conflictCreateHunk.isError, true);
+      assert.match(conflictCreateHunk.content[0].text, /exactly one of create or hunks/);
+      assert.equal(fs.readFileSync(f1, 'utf8'), 'v3\n');
+
       const externalWs = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-ext-apply-'));
       try {
         const extTarget = path.join(externalWs, 'escaped.txt');

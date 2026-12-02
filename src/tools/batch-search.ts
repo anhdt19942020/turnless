@@ -615,6 +615,10 @@ export const batchSearchTool: McpToolDefinition = {
       return { content: [{ type: 'text', text: `Workspace cwd is not a directory: ${requestedCwd}` }], isError: true };
     }
 
+    if (args.queries !== undefined && !Array.isArray(args.queries)) {
+      return { content: [{ type: 'text', text: 'queries must be an array' }], isError: true };
+    }
+
     let rawQueries: unknown[] | null = null;
     if (Array.isArray(args.queries)) {
       rawQueries = args.queries;

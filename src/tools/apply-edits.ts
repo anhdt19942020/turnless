@@ -443,6 +443,19 @@ function formatVerifyOutput(command: string, exitCode: number | null, timedOut: 
   return lines.join('\n');
 }
 
+const HUNK_ITEM_SCHEMA = {
+  type: 'object',
+  properties: {
+    target: { type: 'string' },
+    old_string: { type: 'string', description: 'Alias for target' },
+    replacement: { type: 'string' },
+    new_string: { type: 'string', description: 'Alias for replacement' },
+    startLine: { type: 'integer', minimum: 1 },
+    endLine: { type: 'integer', minimum: 1 },
+    replaceAll: { type: 'boolean' },
+  },
+} as const;
+
 export const applyEditsTool: McpToolDefinition = {
   name: 'apply_edits',
   description:
@@ -466,18 +479,7 @@ export const applyEditsTool: McpToolDefinition = {
             hunks: {
               type: 'array',
               minItems: 1,
-              items: {
-                type: 'object',
-                properties: {
-                  target: { type: 'string' },
-                  old_string: { type: 'string', description: 'Alias for target' },
-                  replacement: { type: 'string' },
-                  new_string: { type: 'string', description: 'Alias for replacement' },
-                  startLine: { type: 'integer', minimum: 1 },
-                  endLine: { type: 'integer', minimum: 1 },
-                  replaceAll: { type: 'boolean' },
-                },
-              },
+              items: HUNK_ITEM_SCHEMA,
             },
           },
         },
@@ -486,7 +488,14 @@ export const applyEditsTool: McpToolDefinition = {
       file_path: { type: 'string', description: 'Alias for single-file path' },
       create: { type: 'string' },
       overwrite: { type: 'boolean' },
-      hunks: { type: 'array', minItems: 1 },
+      hunks: { type: 'array', minItems: 1, items: HUNK_ITEM_SCHEMA },
+      target: { type: 'string', description: 'Single-hunk shorthand target text' },
+      old_string: { type: 'string', description: 'Alias for single-hunk target' },
+      replacement: { type: 'string', description: 'Single-hunk shorthand replacement text' },
+      new_string: { type: 'string', description: 'Alias for single-hunk replacement' },
+      startLine: { type: 'integer', minimum: 1 },
+      endLine: { type: 'integer', minimum: 1 },
+      replaceAll: { type: 'boolean' },
       dryRun: { type: 'boolean', description: 'Validate and preview diffs without writing to disk.' },
       verify: { type: 'string', description: 'Optional safe shell command to run after writing.' },
       verifyTimeoutSec: { type: 'number', description: 'Timeout in seconds for verify (default 60).' },
@@ -499,6 +508,10 @@ export const applyEditsTool: McpToolDefinition = {
       return errorResult(rootRes.error);
     }
     const safeCwd = rootRes.cwd;
+
+    if (args.edits !== undefined && !Array.isArray(args.edits)) {
+      return errorResult('edits must be an array');
+    }
 
     let rawEdits: unknown[] | null = null;
     if (Array.isArray(args.edits)) {
@@ -564,11 +577,26 @@ export const applyEditsTool: McpToolDefinition = {
       seenPaths.add(dedupKey);
 
       const hasCreate = entry.create !== undefined;
+      const hasInlineHunkFields =
+        entry.target !== undefined ||
+        entry.old_string !== undefined ||
+        entry.oldText !== undefined ||
+        entry.replacement !== undefined ||
+        entry.new_string !== undefined ||
+        entry.newText !== undefined;
       const inlineHunk =
-        entry.hunks === undefined &&
-        !hasCreate &&
-        (entry.target !== undefined || entry.old_string !== undefined || entry.oldText !== undefined)
-          ? [entry]
+        entry.hunks === undefined && hasInlineHunkFields
+          ? [{
+              target: entry.target,
+              old_string: entry.old_string,
+              oldText: entry.oldText,
+              replacement: entry.replacement,
+              new_string: entry.new_string,
+              newText: entry.newText,
+              startLine: entry.startLine,
+              endLine: entry.endLine,
+              replaceAll: entry.replaceAll,
+            }]
           : entry.hunks;
       const hasHunks = inlineHunk !== undefined;
       if (hasCreate === hasHunks) {
