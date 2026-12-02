@@ -164,22 +164,22 @@ function resolveTscScript(): string | null {
 }
 
 function checkTestsAndTypecheck(repoDir: string, env: NodeJS.ProcessEnv): TaskValidationResult {
+  const tscScript = resolveTscScript();
+  if (tscScript) {
+    const tscRes = runRepoCommand(process.execPath, [tscScript], repoDir, env);
+    if (!tscRes.ok) {
+      return { passed: false, reason: 'tsc failed' };
+    }
+  } else {
+    const tscBin = process.platform === 'win32' ? 'tsc.cmd' : 'tsc';
+    const tscRes = runRepoCommand(tscBin, [], repoDir, env);
+    if (!tscRes.ok) {
+      return { passed: false, reason: 'tsc failed' };
+    }
+  }
   const testRes = runRepoCommand(process.execPath, ['--test', 'tests/*.test.mjs'], repoDir, env);
   if (!testRes.ok) {
     return { passed: false, reason: 'node --test failed' };
-  }
-  const tscScript = resolveTscScript();
-  if (tscScript) {
-    const tscRes = runRepoCommand(process.execPath, [tscScript, '--noEmit'], repoDir, env);
-    if (!tscRes.ok) {
-      return { passed: false, reason: 'tsc --noEmit failed' };
-    }
-    return { passed: true };
-  }
-  const tscBin = process.platform === 'win32' ? 'tsc.cmd' : 'tsc';
-  const tscRes = runRepoCommand(tscBin, ['--noEmit'], repoDir, env);
-  if (!tscRes.ok) {
-    return { passed: false, reason: 'tsc --noEmit failed' };
   }
   return { passed: true };
 }

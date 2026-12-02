@@ -254,13 +254,21 @@ describe('fixture-repo', () => {
     const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-fixture-test-'));
     try {
       const result = fixtureMod.createFixtureRepo(repoDir, { initGit: true });
-      assert.equal(result.files.length, 16);
+      assert.equal(result.files.length, 17);
       assert.equal(fs.existsSync(path.join(repoDir, 'package.json')), true);
       assert.equal(fs.existsSync(path.join(repoDir, 'tsconfig.json')), true);
       assert.equal(fs.existsSync(path.join(repoDir, '.git')), true);
 
       const childEnv = { ...process.env };
       delete childEnv.NODE_TEST_CONTEXT;
+
+      const tscJs = path.join(ROOT_DIR, 'node_modules', 'typescript', 'bin', 'tsc');
+      execFileSync('node', [tscJs], {
+        cwd: repoDir,
+        env: childEnv,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
 
       const testOut = execFileSync('node', ['--test', 'tests/handlers.test.mjs', 'tests/paginate.test.mjs', 'tests/config.test.mjs'], {
         cwd: repoDir,
@@ -279,7 +287,6 @@ describe('fixture-repo', () => {
       });
       assert.match(lintOut, /Lint clean/);
 
-      const tscJs = path.join(ROOT_DIR, 'node_modules', 'typescript', 'bin', 'tsc');
       execFileSync('node', [tscJs, '--noEmit'], {
         cwd: repoDir,
         env: childEnv,

@@ -27,13 +27,18 @@ function killProcessTree(child: ChildProcess, onDone: () => void): void {
     const doneOnce = (): void => {
       if (finished) return;
       finished = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore if already exited
+      }
       onDone();
     };
     const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
       stdio: 'ignore',
       windowsHide: true,
     });
-    const fallback = setTimeout(doneOnce, 350);
+    const fallback = setTimeout(doneOnce, 500);
     killer.on('close', () => {
       clearTimeout(fallback);
       doneOnce();
@@ -42,11 +47,6 @@ function killProcessTree(child: ChildProcess, onDone: () => void): void {
       clearTimeout(fallback);
       doneOnce();
     });
-    try {
-      child.kill('SIGKILL');
-    } catch {
-      // ignore if already exited
-    }
     return;
   }
 

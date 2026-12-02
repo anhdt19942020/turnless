@@ -255,16 +255,14 @@ describe('apply_edits tool', () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-apply-rb-'));
     try {
       const f1 = path.join(ws, 'first.txt');
-      const blockerFile = path.join(ws, 'blocker');
       fs.writeFileSync(f1, 'before-edit\n');
-      fs.writeFileSync(blockerFile, 'not a directory');
 
       const res = await applyEditsTool.handler(
         {
           edits: [
             { path: 'first.txt', hunks: [{ target: 'before-edit', replacement: 'after-edit' }] },
-            { path: 'new-temp.txt', create: 'should-be-removed\n' },
-            { path: 'blocker/child.txt', create: 'cannot-write\n' },
+            { path: 'sub', create: 'not-a-directory\n' },
+            { path: 'sub/child.txt', create: 'cannot-write\n' },
           ],
         },
         ws,
@@ -273,7 +271,7 @@ describe('apply_edits tool', () => {
       assert.equal(res.isError, true);
       assert.match(res.content[0].text, /Rolled back 2 prior write/);
       assert.equal(fs.readFileSync(f1, 'utf8'), 'before-edit\n');
-      assert.equal(fs.existsSync(path.join(ws, 'new-temp.txt')), false);
+      assert.equal(fs.existsSync(path.join(ws, 'sub')), false);
     } finally {
       fs.rmSync(ws, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
     }

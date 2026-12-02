@@ -80,11 +80,10 @@ export function resolveSafePath(cwd: string, targetPath: string): SafePathResult
     return { ok: false, error: `UNC path is outside workspace: ${targetPath}` };
   }
 
-  const lexical = path.isAbsolute(targetPath)
-    ? path.resolve(targetPath)
-    : path.resolve(cwdReal, targetPath);
+  const isAbs = path.isAbsolute(targetPath);
+  const lexical = isAbs ? path.resolve(targetPath) : path.resolve(cwdReal, targetPath);
 
-  if (!isInsideBoundary(cwdReal, lexical)) {
+  if (!isAbs && !isInsideBoundary(cwdReal, lexical)) {
     return { ok: false, error: `Path escapes workspace boundary: ${targetPath}` };
   }
 
@@ -96,7 +95,7 @@ export function resolveSafePath(cwd: string, targetPath: string): SafePathResult
   }
 
   if (!isInsideBoundary(cwdReal, resolvedReal)) {
-    return { ok: false, error: `Symlink/junction resolves outside workspace: ${targetPath}` };
+    return { ok: false, error: `Path escapes workspace boundary (or symlink/junction): ${targetPath}` };
   }
 
   const rel = path.relative(cwdReal, resolvedReal) || '.';

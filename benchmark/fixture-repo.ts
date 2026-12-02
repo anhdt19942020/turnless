@@ -13,13 +13,15 @@ export interface FixtureRepoResult {
 
 function getFixtureFiles(): Record<string, string> {
   return {
+    '.gitignore': 'dist/\n',
+
     'package.json': JSON.stringify(
       {
         name: 'ledger-core',
         version: '0.1.0',
         type: 'module',
         scripts: {
-          test: 'node --test tests/*.test.mjs',
+          test: 'tsc && node --test tests/*.test.mjs',
           lint: 'node scripts/lint.mjs',
           typecheck: 'tsc --noEmit',
           verify: 'npm run typecheck && npm run lint && npm test',
@@ -36,8 +38,8 @@ function getFixtureFiles(): Record<string, string> {
           target: 'ES2022',
           module: 'NodeNext',
           moduleResolution: 'NodeNext',
-          allowImportingTsExtensions: true,
-          noEmit: true,
+          rootDir: 'src',
+          outDir: 'dist',
           skipLibCheck: true,
         },
         include: ['src/**/*.ts'],
@@ -143,7 +145,7 @@ function getFixtureFiles(): Record<string, string> {
     ].join('\n'),
 
     'src/validators/amount.ts': [
-      "import { AppError, ERR_INVALID_INPUT } from '../errors.ts';",
+      "import { AppError, ERR_INVALID_INPUT } from '../errors.js';",
       '',
       'export function assertPositiveCents(amountCents: number): number {',
       '  if (!Number.isInteger(amountCents) || amountCents <= 0) {',
@@ -155,11 +157,11 @@ function getFixtureFiles(): Record<string, string> {
     ].join('\n'),
 
     'src/handlers/orders.ts': [
-      "import { AppError, ERR_NOT_FOUND } from '../errors.ts';",
-      "import { recordAuditEvent } from '../services/audit.ts';",
-      "import { formatRecordId } from '../utils/format.ts';",
-      "import { paginateSlice, type PageResult } from '../utils/paginate.ts';",
-      "import { assertPositiveCents } from '../validators/amount.ts';",
+      "import { AppError, ERR_NOT_FOUND } from '../errors.js';",
+      "import { recordAuditEvent } from '../services/audit.js';",
+      "import { formatRecordId } from '../utils/format.js';",
+      "import { paginateSlice, type PageResult } from '../utils/paginate.js';",
+      "import { assertPositiveCents } from '../validators/amount.js';",
       '',
       'export interface OrderRecord {',
       '  id: string;',
@@ -191,10 +193,10 @@ function getFixtureFiles(): Record<string, string> {
     ].join('\n'),
 
     'src/handlers/invoices.ts': [
-      "import { AppError, ERR_CONFLICT, ERR_NOT_FOUND } from '../errors.ts';",
-      "import { recordAuditEvent } from '../services/audit.ts';",
-      "import { formatRecordId } from '../utils/format.ts';",
-      "import { assertPositiveCents } from '../validators/amount.ts';",
+      "import { AppError, ERR_CONFLICT, ERR_NOT_FOUND } from '../errors.js';",
+      "import { recordAuditEvent } from '../services/audit.js';",
+      "import { formatRecordId } from '../utils/format.js';",
+      "import { assertPositiveCents } from '../validators/amount.js';",
       '',
       'export interface InvoiceRecord {',
       '  id: string;',
@@ -225,8 +227,8 @@ function getFixtureFiles(): Record<string, string> {
     ].join('\n'),
 
     'src/handlers/quotas.ts': [
-      'import { DEFAULT_TIMEOUT_MS, MAX_BATCH_SIZE } from "../config.ts";',
-      "import { AppError, ERR_QUOTA_EXCEEDED } from '../errors.ts';",
+      'import { DEFAULT_TIMEOUT_MS, MAX_BATCH_SIZE } from "../config.js";',
+      "import { AppError, ERR_QUOTA_EXCEEDED } from '../errors.js';",
       '',
       'export interface QuotaDecision {',
       '  allowed: boolean;',
@@ -248,8 +250,8 @@ function getFixtureFiles(): Record<string, string> {
     ].join('\n'),
 
     'src/services/audit.ts': [
-      "import { CONFIG_SCHEMA_VERSION } from '../config.ts';",
-      "import { formatRecordId } from '../utils/format.ts';",
+      "import { CONFIG_SCHEMA_VERSION } from '../config.js';",
+      "import { formatRecordId } from '../utils/format.js';",
       '',
       'export interface AuditEntry {',
       '  action: string;',
@@ -319,10 +321,10 @@ function getFixtureFiles(): Record<string, string> {
     'tests/handlers.test.mjs': [
       "import assert from 'node:assert/strict';",
       "import test from 'node:test';",
-      "import { handleCancelOrder, handleCreateOrder } from '../src/handlers/orders.ts';",
-      "import { handleIssueInvoice, handleVoidInvoice } from '../src/handlers/invoices.ts';",
-      "import { handleCheckQuota } from '../src/handlers/quotas.ts';",
-      "import { formatRecordId } from '../src/utils/format.ts';",
+      "import { handleCancelOrder, handleCreateOrder } from '../dist/handlers/orders.js';",
+      "import { handleIssueInvoice, handleVoidInvoice } from '../dist/handlers/invoices.js';",
+      "import { handleCheckQuota } from '../dist/handlers/quotas.js';",
+      "import { formatRecordId } from '../dist/utils/format.js';",
       '',
       "test('formatRecordId normalizes prefix and id', () => {",
       "  assert.equal(formatRecordId('ord', 42), 'ORD-42');",
@@ -351,8 +353,8 @@ function getFixtureFiles(): Record<string, string> {
     'tests/paginate.test.mjs': [
       "import assert from 'node:assert/strict';",
       "import test from 'node:test';",
-      "import { paginateSlice } from '../src/utils/paginate.ts';",
-      "import { assertPositiveCents } from '../src/validators/amount.ts';",
+      "import { paginateSlice } from '../dist/utils/paginate.js';",
+      "import { assertPositiveCents } from '../dist/validators/amount.js';",
       '',
       "test('paginateSlice returns 1-based slices accurately', () => {",
       '  const items = [10, 20, 30, 40, 50];',
@@ -376,8 +378,8 @@ function getFixtureFiles(): Record<string, string> {
     'tests/config.test.mjs': [
       "import assert from 'node:assert/strict';",
       "import test from 'node:test';",
-      "import { CONFIG_SCHEMA_VERSION, DEFAULT_TIMEOUT_MS, loadConfig } from '../src/config.ts';",
-      "import { clearAuditEntries, getAuditEntries, recordAuditEvent } from '../src/services/audit.ts';",
+      "import { CONFIG_SCHEMA_VERSION, DEFAULT_TIMEOUT_MS, loadConfig } from '../dist/config.js';",
+      "import { clearAuditEntries, getAuditEntries, recordAuditEvent } from '../dist/services/audit.js';",
       '',
       "test('loadConfig returns defaults and accepts overrides', () => {",
       '  const cfg = loadConfig({ maxBatchSize: 10 });',
