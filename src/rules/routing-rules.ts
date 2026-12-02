@@ -10,6 +10,14 @@ Use \`turnless\` MCP tools to cut tool turns and token overhead while keeping ou
 - **\`apply_edits\`**: Apply multi-hunk or multi-file edits atomically in one call; pass \`verify\` to run a fast check right after writing.
 - **\`run_checks\`**: Run >=2 independent verification commands (typecheck, lint, tests) concurrently with compact output instead of serial shell calls.
 - **Size caps**: Respect \`maxChars\` / \`maxResults\` defaults. When output is truncated, narrow the query, path, or line range rather than dumping whole files.
+
+## Quick Schemas
+
+- \`batch_search\`: \`{ queries: [{ type?: "text"|"regex"|"glob"|"git", pattern, path?, glob?, outputMode?, maxResults? }], cwd?, maxChars? }\` (or top-level \`{ pattern, type? }\`)
+- \`outline\`: \`{ paths: ["src/a.ts", ...], cwd?, maxChars? }\` (or \`{ path: "src/a.ts" }\`)
+- \`read_ranges\`: \`{ files: [{ path, ranges: [[start, end]] }] }\` or \`{ specs: ["src/a.ts:1-20,50-80"] }\` (or \`{ path, startLine, endLine }\`)
+- \`apply_edits\`: \`{ edits: [{ path, hunks?: [{ target, replacement, startLine?, endLine?, replaceAll? }], create?, overwrite? }], dryRun?, verify? }\`
+- \`run_checks\`: \`{ commands: [{ name?, command, cwd?, timeoutSec? } | "npm test"], concurrency?, timeoutSec?, outputMode? }\`
 `;
 
 const FRONTMATTER = [

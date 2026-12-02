@@ -261,10 +261,12 @@ function validateAndPlanHunks(
     if (!raw || typeof raw !== 'object') {
       return { ok: false, error: `Invalid hunk #${i + 1} in ${relPath}` };
     }
-    if (typeof raw.target !== 'string' || raw.target.length === 0) {
+    const rawTarget = raw.target ?? raw.old_string ?? raw.oldText;
+    const rawReplacement = raw.replacement ?? raw.new_string ?? raw.newText;
+    if (typeof rawTarget !== 'string' || rawTarget.length === 0) {
       return { ok: false, error: `Hunk #${i + 1} in ${relPath} requires a non-empty target string` };
     }
-    if (typeof raw.replacement !== 'string') {
+    if (typeof rawReplacement !== 'string') {
       return { ok: false, error: `Hunk #${i + 1} in ${relPath} requires a replacement string` };
     }
     if (raw.replaceAll !== undefined && typeof raw.replaceAll !== 'boolean') {
@@ -295,8 +297,8 @@ function validateAndPlanHunks(
 
     const sliceStart = lineStarts[effStart - 1]!;
     const sliceEnd = effEnd < totalLines ? lineStarts[effEnd]! : contentLf.length;
-    const targetLf = normalizeLineEndings(raw.target, '\n');
-    const replacementLf = normalizeLineEndings(raw.replacement, '\n');
+    const targetLf = normalizeLineEndings(rawTarget, '\n');
+    const replacementLf = normalizeLineEndings(rawReplacement, '\n');
     const replaceAll = raw.replaceAll === true;
 
     const matches = findOccurrences(contentLf, targetLf, sliceStart, sliceEnd, !replaceAll);
@@ -458,6 +460,7 @@ export const applyEditsTool: McpToolDefinition = {
           type: 'object',
           properties: {
             path: { type: 'string' },
+            file_path: { type: 'string', description: 'Alias for path' },
             create: { type: 'string' },
             overwrite: { type: 'boolean' },
             hunks: {
@@ -467,24 +470,28 @@ export const applyEditsTool: McpToolDefinition = {
                 type: 'object',
                 properties: {
                   target: { type: 'string' },
+                  old_string: { type: 'string', description: 'Alias for target' },
                   replacement: { type: 'string' },
+                  new_string: { type: 'string', description: 'Alias for replacement' },
                   startLine: { type: 'integer', minimum: 1 },
                   endLine: { type: 'integer', minimum: 1 },
                   replaceAll: { type: 'boolean' },
                 },
-                required: ['target', 'replacement'],
               },
             },
           },
-          required: ['path'],
         },
       },
+      path: { type: 'string', description: 'Single-file edit shorthand for edits: [{ path, ... }]' },
+      file_path: { type: 'string', description: 'Alias for single-file path' },
+      create: { type: 'string' },
+      overwrite: { type: 'boolean' },
+      hunks: { type: 'array', minItems: 1 },
       dryRun: { type: 'boolean', description: 'Validate and preview diffs without writing to disk.' },
       verify: { type: 'string', description: 'Optional safe shell command to run after writing.' },
       verifyTimeoutSec: { type: 'number', description: 'Timeout in seconds for verify (default 60).' },
       maxChars: { type: 'number', description: 'Maximum response character budget.' },
     },
-    required: ['edits'],
   },
   async handler(args: Record<string, unknown>, defaultCwd: string): Promise<ToolCallResult> {
     const rootRes = resolveRootCwd(args.cwd, defaultCwd);
@@ -493,8 +500,15 @@ export const applyEditsTool: McpToolDefinition = {
     }
     const safeCwd = rootRes.cwd;
 
-    if (!Array.isArray(args.edits) || args.edits.length === 0 || args.edits.length > MAX_EDITS) {
-      return errorResult(`edits must be an array of 1..${MAX_EDITS} entries`);
+    let rawEdits: unknown[] | null = null;
+    if (Array.isArray(args.edits)) {
+      rawEdits = args.edits;
+    } else if (typeof args.path === 'string' || typeof args.file_path === 'string') {
+      rawEdits = [args];
+    }
+
+    if (!rawEdits || rawEdits.length === 0 || rawEdits.length > MAX_EDITS) {
+      return errorResult(`Provide edits (1..${MAX_EDITS} entries) or top-level path with create/hunks`);
     }
 
     if (args.dryRun !== undefined && typeof args.dryRun !== 'boolean') {
@@ -531,13 +545,14 @@ export const applyEditsTool: McpToolDefinition = {
     const plans: PlannedWrite[] = [];
     const seenPaths = new Set<string>();
 
-    for (let i = 0; i < args.edits.length; i++) {
-      const entry = args.edits[i] as EditEntryInput | null;
+    for (let i = 0; i < rawEdits.length; i++) {
+      const entry = rawEdits[i] as (EditEntryInput & Record<string, unknown>) | null;
       if (!entry || typeof entry !== 'object') {
         return errorResult(`Invalid edit entry at index ${i}`);
       }
 
-      const pathCheck = resolveSafePath(safeCwd, entry.path);
+      const rawEntryPath = entry.path ?? entry.file_path;
+      const pathCheck = resolveSafePath(safeCwd, rawEntryPath as string);
       if (!pathCheck.ok) {
         return errorResult(pathCheck.error);
       }
@@ -549,14 +564,20 @@ export const applyEditsTool: McpToolDefinition = {
       seenPaths.add(dedupKey);
 
       const hasCreate = entry.create !== undefined;
-      const hasHunks = entry.hunks !== undefined;
+      const inlineHunk =
+        entry.hunks === undefined &&
+        !hasCreate &&
+        (entry.target !== undefined || entry.old_string !== undefined || entry.oldText !== undefined)
+          ? [entry]
+          : entry.hunks;
+      const hasHunks = inlineHunk !== undefined;
       if (hasCreate === hasHunks) {
         return errorResult(`Edit for ${pathCheck.relative} must provide exactly one of create or hunks`);
       }
 
       const planned = hasCreate
         ? validateAndPlanCreate(entry.create, entry.overwrite, pathCheck.relative, pathCheck.resolved)
-        : validateAndPlanHunks(entry.hunks, pathCheck.relative, pathCheck.resolved);
+        : validateAndPlanHunks(inlineHunk, pathCheck.relative, pathCheck.resolved);
 
       if (!planned.ok) {
         return errorResult(planned.error);

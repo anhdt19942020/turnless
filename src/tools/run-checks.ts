@@ -112,23 +112,29 @@ export const runChecksTool: McpToolDefinition = {
         type: 'array',
         minItems: 1,
         maxItems: MAX_COMMANDS,
+        description: '1..12 commands as strings or { name?, command, cwd?, timeoutSec? } objects',
         items: {
-          type: 'object',
-          properties: {
-            name: { type: 'string' },
-            command: { type: 'string' },
-            cwd: { type: 'string' },
-            timeoutSec: { type: 'number' },
-          },
-          required: ['command'],
+          anyOf: [
+            { type: 'string' },
+            {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                command: { type: 'string' },
+                cwd: { type: 'string' },
+                timeoutSec: { type: 'number' },
+              },
+              required: ['command'],
+            },
+          ],
         },
       },
+      command: { type: 'string', description: 'Single command shorthand for commands: [{ command }]' },
       concurrency: { type: 'integer', minimum: 1, maximum: MAX_CONCURRENCY },
       timeoutSec: { type: 'number' },
       outputMode: { type: 'string', enum: ['compact', 'full'] },
       maxChars: { type: 'number' },
     },
-    required: ['commands'],
   },
   async handler(args: Record<string, unknown>, defaultCwd: string): Promise<ToolCallResult> {
     const rootRes = resolveRootCwd(args.cwd, defaultCwd);
@@ -137,8 +143,15 @@ export const runChecksTool: McpToolDefinition = {
     }
     const rootCwd = rootRes.cwd;
 
-    if (!Array.isArray(args.commands) || args.commands.length === 0 || args.commands.length > MAX_COMMANDS) {
-      return errorResult(`commands must be an array of 1..${MAX_COMMANDS} entries`);
+    let rawCommands: unknown[] | null = null;
+    if (Array.isArray(args.commands)) {
+      rawCommands = args.commands;
+    } else if (typeof args.command === 'string') {
+      rawCommands = [{ command: args.command }];
+    }
+
+    if (!rawCommands || rawCommands.length === 0 || rawCommands.length > MAX_COMMANDS) {
+      return errorResult(`Provide commands (1..${MAX_COMMANDS} entries) or command`);
     }
 
     if (args.concurrency !== undefined && (typeof args.concurrency !== 'number' || !Number.isFinite(args.concurrency))) {
@@ -162,8 +175,11 @@ export const runChecksTool: McpToolDefinition = {
 
     // Pre-validate ALL command cwds and safety rules BEFORE executing any command
     const tasks: ValidatedCommand[] = [];
-    for (let i = 0; i < args.commands.length; i++) {
-      const entry = args.commands[i] as CommandEntryInput | null;
+    for (let i = 0; i < rawCommands.length; i++) {
+      const rawEntry = rawCommands[i];
+      const entry = typeof rawEntry === 'string'
+        ? ({ command: rawEntry } as CommandEntryInput)
+        : (rawEntry as CommandEntryInput | null);
       if (!entry || typeof entry !== 'object' || typeof entry.command !== 'string') {
         return errorResult(`Invalid command entry at index ${i}`);
       }

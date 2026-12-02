@@ -518,7 +518,7 @@ function validateQueryShape(raw: unknown, idx: number): { ok: true; query: Searc
   }
 
   const obj = raw as Record<string, unknown>;
-  const type = obj.type;
+  const type = obj.type === undefined ? 'text' : obj.type;
   if (typeof type !== 'string' || !VALID_QUERY_TYPES.has(type as QueryType)) {
     return { ok: false, error: `Query #${idx + 1} has invalid type "${String(type)}"; expected text|regex|glob|git` };
   }
@@ -573,7 +573,7 @@ export const batchSearchTool: McpToolDefinition = {
         items: {
           type: 'object',
           properties: {
-            type: { type: 'string', enum: ['text', 'regex', 'glob', 'git'] },
+            type: { type: 'string', enum: ['text', 'regex', 'glob', 'git'], description: 'Defaults to "text" if omitted' },
             pattern: { type: 'string' },
             path: { type: 'string' },
             glob: { type: 'string' },
@@ -584,13 +584,20 @@ export const batchSearchTool: McpToolDefinition = {
             maxResults: { type: 'number', minimum: 1, maximum: MAX_ALLOWED_RESULTS },
             sortBy: { type: 'string', enum: ['path', 'mtime'] },
           },
-          required: ['type', 'pattern'],
-          additionalProperties: false,
+          required: ['pattern'],
         },
       },
+      type: { type: 'string', enum: ['text', 'regex', 'glob', 'git'], description: 'Single-query shorthand type (defaults to "text")' },
+      pattern: { type: 'string', description: 'Single-query shorthand pattern' },
+      path: { type: 'string' },
+      glob: { type: 'string' },
+      caseSensitive: { type: 'boolean' },
+      multiline: { type: 'boolean' },
+      outputMode: { type: 'string', enum: ['content', 'files_with_matches', 'count'] },
+      contextLines: { type: 'number', minimum: 0, maximum: MAX_CONTEXT_LINES },
+      maxResults: { type: 'number', minimum: 1, maximum: MAX_ALLOWED_RESULTS },
+      sortBy: { type: 'string', enum: ['path', 'mtime'] },
     },
-    required: ['queries'],
-    additionalProperties: false,
   },
 
   async handler(args: Record<string, unknown>, defaultCwd: string): Promise<ToolCallResult> {
@@ -608,16 +615,25 @@ export const batchSearchTool: McpToolDefinition = {
       return { content: [{ type: 'text', text: `Workspace cwd is not a directory: ${requestedCwd}` }], isError: true };
     }
 
-    if (!Array.isArray(args.queries) || args.queries.length < 1 || args.queries.length > MAX_QUERIES) {
+    let rawQueries: unknown[] | null = null;
+    if (Array.isArray(args.queries)) {
+      rawQueries = args.queries;
+    } else if (args.query && typeof args.query === 'object' && !Array.isArray(args.query)) {
+      rawQueries = [args.query];
+    } else if (typeof args.pattern === 'string') {
+      rawQueries = [args];
+    }
+
+    if (!rawQueries || rawQueries.length < 1 || rawQueries.length > MAX_QUERIES) {
       return {
-        content: [{ type: 'text', text: `queries must be an array with 1..${MAX_QUERIES} items` }],
+        content: [{ type: 'text', text: `Provide queries (1..${MAX_QUERIES} items) or top-level pattern` }],
         isError: true,
       };
     }
 
     let hasFatalOrSafetyError = false;
     const sections = await Promise.all(
-      args.queries.map(async (rawQuery, idx): Promise<string> => {
+      rawQueries.map(async (rawQuery, idx): Promise<string> => {
         const parsed = validateQueryShape(rawQuery, idx);
         if (!parsed.ok) {
           hasFatalOrSafetyError = true;

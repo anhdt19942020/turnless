@@ -902,11 +902,11 @@ export const outlineTool: McpToolDefinition = {
         minItems: 1,
         maxItems: MAX_PATHS,
         items: { type: 'string' },
+        description: '1..40 file paths to outline',
       },
+      path: { type: 'string', description: 'Single file path shorthand for paths: [path]' },
       maxChars: { type: 'number', description: 'Optional character budget (200..32000, default 8000)' },
     },
-    required: ['paths'],
-    additionalProperties: false,
   },
 
   async handler(args: Record<string, unknown>, defaultCwd: string): Promise<ToolCallResult> {
@@ -921,9 +921,20 @@ export const outlineTool: McpToolDefinition = {
     }
     const targetCwd = safeCwd.resolved;
 
-    if (!Array.isArray(args.paths) || args.paths.length < 1 || args.paths.length > MAX_PATHS) {
+    let rawPaths: unknown[] | null = null;
+    if (Array.isArray(args.paths)) {
+      rawPaths = args.paths;
+    } else if (typeof args.paths === 'string') {
+      rawPaths = [args.paths];
+    } else if (typeof args.path === 'string') {
+      rawPaths = [args.path];
+    } else if (Array.isArray(args.files)) {
+      rawPaths = args.files;
+    }
+
+    if (!rawPaths || rawPaths.length < 1 || rawPaths.length > MAX_PATHS) {
       return {
-        content: [{ type: 'text', text: `paths must be an array with 1..${MAX_PATHS} file paths` }],
+        content: [{ type: 'text', text: `Provide paths (1..${MAX_PATHS} file paths) or path` }],
         isError: true,
       };
     }
@@ -931,7 +942,7 @@ export const outlineTool: McpToolDefinition = {
     let hasSafetyError = false;
     const sections: string[] = [];
 
-    for (const rawPath of args.paths) {
+    for (const rawPath of rawPaths) {
       if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
         hasSafetyError = true;
         sections.push('=== invalid path ===\n[error] Path must be a non-empty string');
