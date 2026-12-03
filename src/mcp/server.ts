@@ -41,7 +41,7 @@ export interface TurnlessMcpServerOptions {
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
-const SERVER_VERSION = '0.2.1';
+const SERVER_VERSION = '0.2.2';
 
 function writeResponse(payload: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(payload)}\n`);

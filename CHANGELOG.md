@@ -2,6 +2,11 @@
 
 All notable changes to `turnless` will be documented in this file.
 
+## [0.2.2] - 2026-12-03
+
+### Added
+- **`claude`:** Wired `--claude` (`claudeMode`) across `claude-plugin/.mcp.json`, installer-generated `plugin/.mcp.json`, and installer-merged `~/.claude.json` / `.mcp.json` (preserving user-configured opt-out fields on `mcpServers.turnless`); emitted concise `batch_search` routing instructions in `initialize.result.instructions` and per-tool `_meta: { "anthropic/alwaysLoad": true }` on `batch_search` (`7,648` bytes total `tools/list` schema), and upgraded `turnless doctor --host claude` to verify both on the wire.
+
 ## [0.2.1] - 2026-12-03
 
 ### Fixed & Added
