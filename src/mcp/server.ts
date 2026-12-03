@@ -19,6 +19,7 @@ export interface McpToolDefinition {
   description: string;
   inputSchema: Record<string, unknown>;
   annotations?: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
   handler: (
     args: Record<string, unknown>,
     defaultCwd: string,
@@ -74,11 +75,12 @@ export class TurnlessMcpServer {
   }
 
   listTools(): Array<Omit<McpToolDefinition, 'handler'>> {
-    return [...this.tools.values()].map(({ name, description, inputSchema, annotations }) => ({
+    return [...this.tools.values()].map(({ name, description, inputSchema, annotations, _meta }) => ({
       name,
       description,
       inputSchema,
       ...(annotations ? { annotations } : {}),
+      ...(_meta ? { _meta } : {}),
     }));
   }
 

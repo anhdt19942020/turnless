@@ -10,6 +10,42 @@ import { TurnlessMcpServer } from './server.js';
 export interface CreateServerOptions {
   snapshotInstructions?: boolean;
   multiWorkspace?: boolean;
+  claudeMode?: boolean;
+}
+
+export const CLAUDE_ROUTING_INSTRUCTIONS_PREFIX =
+  'For 2+ independent searches, use one `batch_search` call with `queries[]` instead of separate Grep, Glob, or shell searches.';
+
+export const CLAUDE_ROUTING_INSTRUCTIONS =
+  `${CLAUDE_ROUTING_INSTRUCTIONS_PREFIX} Each query defaults to exact text with \`outputMode: "content"\` (\`file:line\` snippets) and accepts \`path\` and \`maxResults\`.`;
+
+function buildInstructionsProvider(
+  defaultCwd: string,
+  opts: CreateServerOptions,
+): (() => string | undefined) | undefined {
+  const claudeMode = Boolean(opts.claudeMode);
+  const snapshotInstructions = Boolean(opts.snapshotInstructions);
+  if (claudeMode && snapshotInstructions) {
+    return () => `${CLAUDE_ROUTING_INSTRUCTIONS}\n\n${buildWorkspaceSnapshot(defaultCwd)}`;
+  }
+  if (claudeMode) {
+    return () => CLAUDE_ROUTING_INSTRUCTIONS;
+  }
+  if (snapshotInstructions) {
+    return () => buildWorkspaceSnapshot(defaultCwd);
+  }
+  return undefined;
+}
+
+function withClaudeAlwaysLoad(tool: McpToolDefinition): McpToolDefinition {
+  if (tool.name !== 'batch_search') return tool;
+  return {
+    ...tool,
+    _meta: {
+      ...tool._meta,
+      'anthropic/alwaysLoad': true,
+    },
+  };
 }
 
 const MULTI_WORKSPACE_CWD_DESCRIPTION =
@@ -47,11 +83,10 @@ export function createTurnlessServer(
   opts: CreateServerOptions = {},
 ): TurnlessMcpServer {
   const multiWorkspace = Boolean(opts.multiWorkspace);
+  const claudeMode = Boolean(opts.claudeMode);
   const server = new TurnlessMcpServer(defaultCwd, {
     multiWorkspace,
-    instructionsProvider: opts.snapshotInstructions
-      ? () => buildWorkspaceSnapshot(defaultCwd)
-      : undefined,
+    instructionsProvider: buildInstructionsProvider(defaultCwd, opts),
   });
   const baseTools = [
     batchSearchTool,
@@ -60,8 +95,9 @@ export function createTurnlessServer(
     applyEditsTool,
     runChecksTool,
   ];
-  for (const tool of baseTools) {
-    server.registerTool(multiWorkspace ? withMultiWorkspaceCwdSchema(tool) : tool);
+  for (const baseTool of baseTools) {
+    const workspaceTool = multiWorkspace ? withMultiWorkspaceCwdSchema(baseTool) : baseTool;
+    server.registerTool(claudeMode ? withClaudeAlwaysLoad(workspaceTool) : workspaceTool);
   }
   return server;
 }

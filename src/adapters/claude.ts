@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { writeFileAtomic } from '../core/fs-utils.js';
+import { CLAUDE_ROUTING_INSTRUCTIONS_PREFIX } from '../mcp/create-server.js';
 import { renderRoutingRules } from '../rules/routing-rules.js';
 import {
   VERSION,
@@ -101,7 +102,7 @@ export async function install(opts: ClaudeAdapterOptions = {}): Promise<AdapterA
       turnless: {
         type: 'stdio',
         command: 'node',
-        args: [paths.installedServerPath],
+        args: [paths.installedServerPath, '--claude'],
       },
     },
   };
@@ -133,13 +134,15 @@ export async function install(opts: ClaudeAdapterOptions = {}): Promise<AdapterA
     actions.push(`generated plugin directory ${paths.pluginDir}`);
   }
 
-  // Merge MCP config
+  // Merge MCP config (preserve user-level properties such as opt-out keys on mcpServers.turnless)
   const { data: mcpData } = readJsonRecord(paths.mcpConfigPath);
   const existingServers = isPlainObject(mcpData.mcpServers) ? { ...mcpData.mcpServers } : {};
+  const priorTurnless = isPlainObject(existingServers.turnless) ? existingServers.turnless : {};
   existingServers.turnless = {
+    ...priorTurnless,
     type: 'stdio',
     command: 'node',
-    args: [paths.installedServerPath],
+    args: [paths.installedServerPath, '--claude'],
   };
   writeJsonMerged(
     paths.mcpConfigPath,
@@ -248,13 +251,27 @@ export async function doctor(opts: ClaudeAdapterOptions = {}): Promise<DoctorRes
 
   try {
     const { exists, data } = readJsonRecord(paths.mcpConfigPath);
-    const hasTurnless = exists && isPlainObject(data.mcpServers) && isPlainObject(data.mcpServers.turnless);
+    const mainEntry = exists && isPlainObject(data.mcpServers) && isPlainObject(data.mcpServers.turnless)
+      ? data.mcpServers.turnless
+      : null;
+    const mainHasFlag = Boolean(mainEntry && Array.isArray(mainEntry.args) && mainEntry.args.includes('--claude'));
+
+    const pluginMcpPath = path.join(paths.pluginDir, '.mcp.json');
+    const pluginRecord = readJsonRecord(pluginMcpPath);
+    const pluginEntry = pluginRecord.exists
+      && isPlainObject(pluginRecord.data.mcpServers)
+      && isPlainObject(pluginRecord.data.mcpServers.turnless)
+      ? pluginRecord.data.mcpServers.turnless
+      : null;
+    const pluginHasFlag = Boolean(pluginEntry && Array.isArray(pluginEntry.args) && pluginEntry.args.includes('--claude'));
+
+    const hasTurnless = mainHasFlag && pluginHasFlag;
     checks.push({
       name: 'mcp-config',
       ok: hasTurnless,
       detail: hasTurnless
-        ? `Found mcpServers.turnless in ${paths.mcpConfigPath}`
-        : `Missing mcpServers.turnless in ${paths.mcpConfigPath}`,
+        ? `Found mcpServers.turnless (--claude) in ${paths.mcpConfigPath} and ${pluginMcpPath}`
+        : `Missing mcpServers.turnless or --claude arg in ${paths.mcpConfigPath} / ${pluginMcpPath}`,
     });
   } catch (err) {
     checks.push({ name: 'mcp-config', ok: false, detail: (err as Error).message });
@@ -282,7 +299,14 @@ export async function doctor(opts: ClaudeAdapterOptions = {}): Promise<DoctorRes
   });
 
   if (fs.existsSync(paths.installedServerPath)) {
-    checks.push(await probeMcpStdio(paths.installedServerPath, paths.cwd));
+    checks.push(
+      await probeMcpStdio(paths.installedServerPath, paths.cwd, {
+        extraArgs: ['--claude'],
+        expectInstructionsPrefix: CLAUDE_ROUTING_INSTRUCTIONS_PREFIX,
+        forbidInstructionsSubstring: '[turnless workspace snapshot',
+        expectAlwaysLoadTools: ['batch_search'],
+      }),
+    );
   } else {
     checks.push({ name: 'mcp-stdio', ok: false, detail: `Server binary missing: ${paths.installedServerPath}` });
   }

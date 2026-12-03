@@ -114,15 +114,34 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
     }
   });
 
-  it('validates static claude-plugin JSON files', () => {
+  it('validates static claude-plugin JSON files', async () => {
     const pluginJson = readJson(path.join(ROOT_DIR, 'claude-plugin/.claude-plugin/plugin.json'));
     const mcpJson = readJson(path.join(ROOT_DIR, 'claude-plugin/.mcp.json'));
     const hooksJson = readJson(path.join(ROOT_DIR, 'claude-plugin/hooks/hooks.json'));
 
     assert.equal(pluginJson.name, 'turnless');
     assert.equal(mcpJson.mcpServers.turnless.command, 'node');
+    assert.deepEqual(mcpJson.mcpServers.turnless.args, ['${CLAUDE_PLUGIN_ROOT}/../dist/server.mjs', '--claude']);
     assert.ok(Array.isArray(hooksJson.hooks.SessionStart));
     assert.equal(hooksJson.hooks.SessionStart.length, 1);
+
+    const serverPath = path.join(tempDistDir, 'server.mjs');
+    const { stdout } = await new Promise((resolve, reject) => {
+      const child = execFile(process.execPath, [serverPath, '--claude', '--cwd', ROOT_DIR], { timeout: 5000 }, (err, out) => {
+        if (err) reject(err);
+        else resolve({ stdout: out });
+      });
+      const reqs = [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+        JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      ];
+      child.stdin.write(`${reqs.join('\n')}\n`);
+      child.stdin.end();
+    });
+    const responses = stdout.trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(responses[0].result.instructions.startsWith('For 2+ independent searches, use one `batch_search` call with `queries[]` instead of separate Grep, Glob, or shell searches.'));
+    assert.deepEqual(responses[1].result.tools[0]._meta, { 'anthropic/alwaysLoad': true });
   });
 
   it('supports CLI --version, --help, snapshot, and fails cleanly on invalid arguments', async () => {
@@ -211,7 +230,50 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
     const mergedClaude = readJson(claudeJsonPath);
     assert.deepEqual(mergedClaude.mcpServers['my-existing-mcp'], initialClaudeJson.mcpServers['my-existing-mcp']);
     assert.ok(mergedClaude.mcpServers.turnless);
+    assert.ok(mergedClaude.mcpServers.turnless.args.includes('--claude'));
+    assert.equal(mergedClaude.mcpServers.turnless.alwaysLoad, undefined);
     assert.equal(mergedClaude.theme, 'dark');
+
+    const generatedPluginMcp = readJson(path.join(homeDir, '.turnless', 'hosts', 'claude', 'plugin', '.mcp.json'));
+    assert.ok(generatedPluginMcp.mcpServers.turnless.args.includes('--claude'));
+
+    // Preserve user opt-out fields on mcpServers.turnless across re-install
+    writeJson(claudeJsonPath, {
+      ...mergedClaude,
+      mcpServers: {
+        ...mergedClaude.mcpServers,
+        turnless: {
+          ...mergedClaude.mcpServers.turnless,
+          alwaysLoad: false,
+          disabled: false,
+        },
+      },
+    });
+    const instOptOut = await runCli(['install', '--host', 'claude', '--json'], { homeDir });
+    assert.equal(instOptOut.exitCode, 0);
+    const preservedClaude = readJson(claudeJsonPath);
+    assert.equal(preservedClaude.mcpServers.turnless.alwaysLoad, false);
+    assert.equal(preservedClaude.mcpServers.turnless.disabled, false);
+    assert.ok(preservedClaude.mcpServers.turnless.args.includes('--claude'));
+
+    // Doctor must fail when --claude is removed from mcpServers.turnless.args
+    writeJson(claudeJsonPath, {
+      ...preservedClaude,
+      mcpServers: {
+        ...preservedClaude.mcpServers,
+        turnless: {
+          ...preservedClaude.mcpServers.turnless,
+          args: [preservedClaude.mcpServers.turnless.args[0]],
+        },
+      },
+    });
+    const missingFlagDoc = await runCli(['doctor', '--host', 'claude', '--json'], { homeDir });
+    assert.equal(missingFlagDoc.exitCode, 1);
+    assert.equal(JSON.parse(missingFlagDoc.stdout).ok, false);
+
+    // Restore clean install before testing uninstall
+    const instRestore = await runCli(['install', '--host', 'claude', '--json'], { homeDir });
+    assert.equal(instRestore.exitCode, 0);
 
     const mergedSettings = readJson(settingsPath);
     assert.equal(mergedSettings.hooks.SessionStart.length, 2);
