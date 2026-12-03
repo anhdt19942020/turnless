@@ -47,7 +47,7 @@ npx turnless uninstall --host codex
 - `--scope <user|project>` — cài ở user home hoặc project hiện tại
 - `--dry-run` — xem trước thay đổi mà không ghi file
 - `--json` — xuất kết quả `install` / `doctor` dạng JSON
-- `turnless serve [--cwd <dir>] [--snapshot-instructions]` — chạy trực tiếp MCP JSON-RPC 2.0 stdio server (tùy chọn gắn workspace snapshot vào `initialize.instructions`)
+- `turnless serve [--cwd <dir>] [--snapshot-instructions] [--multi-workspace]` — chạy trực tiếp MCP JSON-RPC 2.0 stdio server (tùy chọn gắn workspace snapshot vào `initialize.instructions` hoặc bật chế độ kiểm tra `cwd` đa-workspace)
 - `turnless snapshot [--cwd <dir>]` — in workspace snapshot chỉ-đọc
 
 ### Chế độ Plugin cho Claude Code

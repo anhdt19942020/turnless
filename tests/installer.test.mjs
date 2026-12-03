@@ -470,6 +470,23 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
     );
     assert.equal(projDoc.exitCode, 0, projDoc.stdout);
 
+    // Doctor must fail when --cwd points to a mismatched directory
+    const origProjMcp = readJson(path.join(projPluginDir, 'mcp_config.json'));
+    writeJson(path.join(projPluginDir, 'mcp_config.json'), {
+      mcpServers: {
+        turnless: {
+          ...origProjMcp.mcpServers.turnless,
+          args: [origProjMcp.mcpServers.turnless.args[0], '--cwd', path.join(projectDir, 'wrong-dir')],
+        },
+      },
+    });
+    const wrongCwdDoc = await runCli(
+      ['doctor', '--host', 'antigravity', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(wrongCwdDoc.exitCode, 1);
+    assert.equal(JSON.parse(wrongCwdDoc.stdout).ok, false);
+
     const projUninst = await runCli(
       ['uninstall', '--host', 'agy', '--scope', 'project', '--cwd', projectDir, '--json'],
       { homeDir, cwd: projectDir },

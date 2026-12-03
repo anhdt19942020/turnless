@@ -28,6 +28,14 @@ export interface GitArgsValidation {
 
 const IS_WINDOWS = process.platform === 'win32';
 
+function isUncPath(rawPath: string): boolean {
+  return IS_WINDOWS && /^[/\\]{2}/.test(rawPath);
+}
+
+function isQualifiedAbsolutePath(rawPath: string): boolean {
+  return IS_WINDOWS ? /^[A-Za-z]:[\\/]/.test(rawPath) : path.isAbsolute(rawPath);
+}
+
 function normalizeForCompare(p: string): string {
   const normalized = path.resolve(p);
   return IS_WINDOWS ? normalized.toLowerCase() : normalized;
@@ -76,7 +84,7 @@ export function resolveSafePath(cwd: string, targetPath: string): SafePathResult
     return { ok: false, error: `Workspace cwd does not exist: ${cwd}` };
   }
 
-  if (IS_WINDOWS && targetPath.startsWith('\\\\') && !cwdReal.startsWith('\\\\')) {
+  if (isUncPath(targetPath) && !isUncPath(cwdReal)) {
     return { ok: false, error: `UNC path is outside workspace: ${targetPath}` };
   }
 
@@ -456,30 +464,15 @@ export interface ResolveRootCwdOptions {
   candidatePaths?: readonly string[];
 }
 
-function getBlockedSystemRoots(): string[] {
-  if (IS_WINDOWS) {
-    const sysRoot = process.env.SystemRoot?.trim() || 'C:\\Windows';
-    return [path.resolve(sysRoot)];
-  }
-  return ['/etc', '/proc', '/sys', '/dev'];
-}
-
-function isUnsafeMultiWorkspaceDir(realDir: string): boolean {
-  if (path.dirname(realDir) === realDir) {
-    return true;
-  }
-  return getBlockedSystemRoots().some((sysDir) => isInsideBoundary(sysDir, realDir));
-}
-
 function validateMultiWorkspaceDir(rawDir: string): { ok: true; cwd: string } | { ok: false; error: string } {
   const trimmed = rawDir.trim();
   if (trimmed.length === 0 || trimmed.includes('\0')) {
     return { ok: false, error: 'cwd must be a non-empty string' };
   }
-  if (IS_WINDOWS && trimmed.startsWith('\\\\')) {
+  if (isUncPath(trimmed)) {
     return { ok: false, error: `Refusing UNC path as workspace: ${rawDir}` };
   }
-  if (!path.isAbsolute(trimmed)) {
+  if (!isQualifiedAbsolutePath(trimmed)) {
     return { ok: false, error: `Multi-workspace cwd must be an absolute path: ${rawDir}` };
   }
 
@@ -493,7 +486,18 @@ function validateMultiWorkspaceDir(rawDir: string): { ok: true; cwd: string } | 
   if (!fs.statSync(realDir).isDirectory()) {
     return { ok: false, error: `cwd is not an existing directory: ${rawDir}` };
   }
-  if (isUnsafeMultiWorkspaceDir(realDir)) {
+
+  const rawSystemRoots = IS_WINDOWS
+    ? [path.resolve(process.env.SystemRoot?.trim() || 'C:\\Windows')]
+    : ['/etc', '/proc', '/sys', '/dev', '/System', '/usr', '/bin', '/sbin'];
+  const blockedSystemRoots = rawSystemRoots.map((dir) => {
+    try {
+      return fs.realpathSync(dir);
+    } catch {
+      return dir;
+    }
+  });
+  if (path.dirname(realDir) === realDir || blockedSystemRoots.some((sysDir) => isInsideBoundary(sysDir, realDir))) {
     return { ok: false, error: `Refusing unsafe root directory as workspace: ${rawDir}` };
   }
   return { ok: true, cwd: realDir };
@@ -531,28 +535,21 @@ function inferMultiWorkspaceRoot(candidatePaths: readonly string[]): string | nu
   for (const raw of candidatePaths) {
     if (typeof raw !== 'string') return null;
     const trimmed = raw.trim();
-    if (trimmed.length === 0 || trimmed.includes('\0')) return null;
-    if (IS_WINDOWS && trimmed.startsWith('\\\\')) return null;
-    if (!path.isAbsolute(trimmed)) return null;
-
-    let resolved: string;
-    try {
-      resolved = resolveWithDeepestExistingAncestor(path.resolve(trimmed));
-    } catch {
+    if (trimmed.length === 0 || trimmed.includes('\0') || isUncPath(trimmed) || !isQualifiedAbsolutePath(trimmed)) {
       return null;
     }
 
-    let dir = resolved;
-    if (fs.existsSync(dir) && !fs.statSync(dir).isDirectory()) {
-      dir = path.dirname(dir);
-    } else {
-      while (!fs.existsSync(dir)) {
-        const parent = path.dirname(dir);
-        if (parent === dir) break;
-        dir = parent;
-      }
+    // Walk lexically without following symlinks so out-of-repo symlinks still fail containment later.
+    const lexical = path.resolve(trimmed);
+    let dir = fs.existsSync(lexical) && fs.lstatSync(lexical).isDirectory()
+      ? lexical
+      : path.dirname(lexical);
+    while (!fs.existsSync(dir) || fs.lstatSync(dir).isSymbolicLink()) {
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
     }
-    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+    if (!fs.existsSync(dir) || !fs.lstatSync(dir).isDirectory()) {
       return null;
     }
     candidateDirs.push(dir);
@@ -570,7 +567,7 @@ function inferMultiWorkspaceRoot(candidatePaths: readonly string[]): string | nu
     }
     cursor = path.dirname(cursor);
   }
-  return common;
+  return null;
 }
 
 /**

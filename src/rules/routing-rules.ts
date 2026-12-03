@@ -32,6 +32,7 @@ const FRONTMATTER = [
 
 const CLAUDE_HEADER = '<!-- managed-by: turnless -->\n\n';
 
+// Antigravity namespaces plugin MCP tools as mcp_<plugin>_<server>_<tool> (hence mcp_turnless_turnless_*).
 const ANTIGRAVITY_NOTE = `> **Antigravity multi-workspace mode:** Always pass \`cwd\` set to the active workspace root directory (\`Command Working Directory\` / \`Active Workspaces\`). Prefer eager \`mcp_turnless_turnless_batch_search\`, \`mcp_turnless_turnless_batch_outline\`, \`mcp_turnless_turnless_batch_read\`, \`mcp_turnless_turnless_batch_edit\`, and \`mcp_turnless_turnless_batch_check\` over \`run_command\` (\`Select-String\`, \`Get-ChildItem\`, \`git status|diff|log\`) and sequential \`read_file\` calls — including during read-only planning.
 
 `;

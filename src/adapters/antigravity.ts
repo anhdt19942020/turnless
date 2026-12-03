@@ -4,6 +4,7 @@ import path from 'node:path';
 import { writeFileAtomic } from '../core/fs-utils.js';
 import { renderRoutingRules } from '../rules/routing-rules.js';
 import {
+  REQUIRED_TOOLS,
   VERSION,
   copyRuntimeFile,
   defaultDistDir,
@@ -84,18 +85,13 @@ export async function install(opts: AdapterOptions = {}): Promise<AdapterActionR
   const mcpArgs = paths.scope === 'project'
     ? [paths.installedServerPath, '--cwd', paths.cwd]
     : [paths.installedServerPath, '--multi-workspace'];
+  const eagerTools = Object.fromEntries(REQUIRED_TOOLS.map((name) => [name, { eager: true }]));
   const mcpConfig = {
     mcpServers: {
       turnless: {
         command: 'node',
         args: mcpArgs,
-        tools: {
-          batch_search: { eager: true },
-          batch_outline: { eager: true },
-          batch_read: { eager: true },
-          batch_edit: { eager: true },
-          batch_check: { eager: true },
-        },
+        tools: eagerTools,
       },
     },
   };
@@ -198,7 +194,6 @@ export async function doctor(opts: AdapterOptions = {}): Promise<DoctorResult> {
       : `Missing files: ${missingFiles.join(', ')}`,
   });
 
-  const requiredTools = ['batch_search', 'batch_outline', 'batch_read', 'batch_edit', 'batch_check'];
   const expectedScopeArg = paths.scope === 'project' ? '--cwd' : '--multi-workspace';
 
   try {
@@ -207,9 +202,12 @@ export async function doctor(opts: AdapterOptions = {}): Promise<DoctorResult> {
       ? data.mcpServers.turnless
       : undefined;
     const argsList = Array.isArray(serverEntry?.args) ? serverEntry.args : [];
-    const hasScopeArg = argsList.includes(expectedScopeArg);
+    const cwdIdx = argsList.indexOf('--cwd');
+    const hasScopeArg = paths.scope === 'project'
+      ? cwdIdx !== -1 && argsList[cwdIdx + 1] === paths.cwd
+      : argsList.includes('--multi-workspace');
     const toolsMap = isPlainObject(serverEntry?.tools) ? serverEntry.tools : {};
-    const eagerOk = requiredTools.every(
+    const eagerOk = REQUIRED_TOOLS.every(
       (name) => isPlainObject(toolsMap[name]) && toolsMap[name].eager === true,
     );
     const hasTurnless = Boolean(serverEntry) && hasScopeArg && eagerOk;

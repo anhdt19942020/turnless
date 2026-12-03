@@ -47,7 +47,7 @@ npx turnless uninstall --host codex
 - `--scope <user|project>` — install into user home or current project directory
 - `--dry-run` — preview planned changes without writing files
 - `--json` — machine-readable `install` / `doctor` output
-- `turnless serve [--cwd <dir>] [--snapshot-instructions]` — start the MCP JSON-RPC 2.0 stdio server directly (optionally exposing workspace snapshot on `initialize.instructions`)
+- `turnless serve [--cwd <dir>] [--snapshot-instructions] [--multi-workspace]` — start the MCP JSON-RPC 2.0 stdio server directly (optionally exposing workspace snapshot on `initialize.instructions` or enabling multi-workspace `cwd` containment)
 - `turnless snapshot [--cwd <dir>]` — print the read-only workspace snapshot
 
 ### Claude Code Plugin Mode

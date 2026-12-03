@@ -135,7 +135,7 @@ export const runChecksTool: McpToolDefinition = {
       return errorResult(`Provide commands (1..${MAX_COMMANDS} entries) or command`);
     }
 
-    const candidatePaths = rawCommands
+    const candidateCwds = rawCommands
       .map((entry) => (entry && typeof entry === 'object' && !Array.isArray(entry)
         ? (entry as Record<string, unknown>).cwd
         : undefined))
@@ -143,7 +143,7 @@ export const runChecksTool: McpToolDefinition = {
 
     const rootRes = resolveRootCwd(args.cwd, defaultCwd, {
       multiWorkspace: context?.multiWorkspace,
-      candidatePaths,
+      candidatePaths: candidateCwds,
     });
     if (!rootRes.ok) {
       return errorResult(rootRes.error);

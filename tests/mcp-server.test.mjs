@@ -317,8 +317,78 @@ describe('TurnlessMcpServer handleMessage', () => {
       });
       assert.equal(inferredOutline[0].result.isError, undefined);
       assert.match(inferredOutline[0].result.content[0].text, /function greet\(\) \[1-3\]/);
+
+      // Non-.git file outside any repo must NOT infer its parent directory as workspace root
+      const nonGitDir = path.join(tmpBase, 'non-git-dir');
+      fs.mkdirSync(nonGitDir, { recursive: true });
+      const nonGitFile = path.join(nonGitDir, 'plain.ts');
+      fs.writeFileSync(nonGitFile, 'export const v = 1;\n', 'utf8');
+      const noGitInfer = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
+        params: {
+          name: 'batch_outline',
+          arguments: { paths: [nonGitFile] },
+        },
+      });
+      assert.equal(noGitInfer[0].result.isError, true);
+      assert.match(noGitInfer[0].result.content[0].text, /Missing required cwd/);
+
+      if (process.platform === 'win32') {
+        const forwardUnc = await captureHandleMessage(server, {
+          jsonrpc: '2.0',
+          id: 8,
+          method: 'tools/call',
+          params: {
+            name: 'batch_search',
+            arguments: { cwd: '//server/share/sub', queries: [{ type: 'glob', pattern: '*' }] },
+          },
+        });
+        assert.equal(forwardUnc[0].result.isError, true);
+        assert.match(forwardUnc[0].result.content[0].text, /Refusing UNC path/);
+
+        const driveless = await captureHandleMessage(server, {
+          jsonrpc: '2.0',
+          id: 9,
+          method: 'tools/call',
+          params: {
+            name: 'batch_search',
+            arguments: { cwd: '/projects/app', queries: [{ type: 'glob', pattern: '*' }] },
+          },
+        });
+        assert.equal(driveless[0].result.isError, true);
+        assert.match(driveless[0].result.content[0].text, /Multi-workspace cwd must be an absolute path/);
+      }
+
+      // Symlink/junction inside repoDir pointing to an external .git repo must be blocked even when cwd is omitted
+      const outsideGitDir = path.join(tmpBase, 'outside-git-repo');
+      fs.mkdirSync(path.join(outsideGitDir, '.git'), { recursive: true });
+      const leakTarget = path.join(outsideGitDir, 'leak.ts');
+      fs.writeFileSync(leakTarget, 'export const leaked = true;\n', 'utf8');
+      const linkPath = path.join(repoDir, 'linked-out');
+      fs.symlinkSync(outsideGitDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+      try {
+        const symlinkOutline = await captureHandleMessage(server, {
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'tools/call',
+          params: {
+            name: 'batch_outline',
+            arguments: { paths: [path.join(linkPath, 'leak.ts')] },
+          },
+        });
+        assert.equal(symlinkOutline[0].result.isError, true);
+        assert.match(symlinkOutline[0].result.content[0].text, /escapes workspace boundary/i);
+      } finally {
+        try {
+          fs.unlinkSync(linkPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
     } finally {
-      fs.rmSync(tmpBase, { recursive: true, force: true });
+      fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
     }
   });
 });
