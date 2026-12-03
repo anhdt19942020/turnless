@@ -235,6 +235,62 @@ describe('offline-analyze', () => {
     assert.doesNotThrow(() => offlineMod.assertSanitizedReport(serialized));
   });
 
+  it('parses Codex rollout and Antigravity transcript JSONL sessions safely', () => {
+    const codexLines = [
+      JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }),
+      JSON.stringify({
+        type: 'response_item',
+        payload: { type: 'custom_tool_call', name: 'exec', arguments: JSON.stringify({ cmd: 'git log -n 5' }) },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        payload: { type: 'function_call', name: 'exec', arguments: 'npm test' },
+      }),
+      JSON.stringify({
+        type: 'response_item',
+        payload: { type: 'function_call_output', output: 'y'.repeat(9000) },
+      }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }),
+      JSON.stringify({
+        type: 'response_item',
+        payload: { type: 'function_call', name: 'exec_command', arguments: 'npm run typecheck' },
+      }),
+    ];
+
+    const codexRes = offlineMod.analyzeCodexLines(codexLines);
+    assert.equal(codexRes.host, 'codex');
+    assert.equal(codexRes.totalToolCalls, 3);
+    assert.equal(codexRes.oversizedToolOutputs, 1);
+    assert.equal(codexRes.burstBreakdown.checkBursts, 1);
+
+    const agyLines = [
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'read_file', args: { Path: 'src/a.ts' } }],
+      }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'read_file', args: { Path: 'src/b.ts' } }],
+      }),
+      JSON.stringify({
+        type: 'GENERIC',
+        source: 'TOOL',
+        content: 'w'.repeat(8500),
+      }),
+    ];
+
+    const agyRes = offlineMod.analyzeAntigravityLines(agyLines);
+    assert.equal(agyRes.host, 'antigravity');
+    assert.equal(agyRes.totalToolCalls, 2);
+    assert.equal(agyRes.burstBreakdown.readBursts, 1);
+    assert.equal(agyRes.oversizedToolOutputs, 1);
+
+    const report = offlineMod.buildOfflineReport([], [], [codexRes], [agyRes]);
+    assert.equal(report.hosts.codex.sessionsAnalyzed, 1);
+    assert.equal(report.hosts.antigravity.sessionsAnalyzed, 1);
+    assert.doesNotThrow(() => offlineMod.assertSanitizedReport(JSON.stringify(report)));
+  });
+
   it('assertSanitizedReport rejects leaked paths, home dirs, and usernames', () => {
     assert.throws(() => offlineMod.assertSanitizedReport('{"p":"C:\\\\dev\\\\secret"}'));
     assert.throws(() => offlineMod.assertSanitizedReport('{"p":"D:\\\\work\\\\sample-repo"}'));
@@ -337,5 +393,82 @@ describe('live-ab helpers', () => {
     assert.equal(parsed.inputTokens, 1200);
     assert.equal(parsed.outputTokens, 340);
     assert.equal(parsed.cacheReadInputTokens, 800);
+
+    const claudeCmd = liveAbMod.buildLiveArmCommand({
+      host: 'claude',
+      prompt: 'test prompt',
+      mcpConfigPath: '/tmp/mcp.json',
+      systemPrompt: 'sys',
+    });
+    assert.equal(claudeCmd.bin, 'claude');
+    assert.ok(claudeCmd.args.includes('--append-system-prompt'));
+
+    const codexCmd = liveAbMod.buildLiveArmCommand({
+      host: 'codex',
+      prompt: 'test prompt',
+      mcpConfigPath: '/tmp/mcp.json',
+      systemPrompt: 'sys',
+    });
+    assert.equal(codexCmd.bin, 'codex');
+    assert.equal(codexCmd.args[0], 'exec');
+    assert.ok(codexCmd.args.includes('-s'));
+    assert.ok(codexCmd.args.includes('workspace-write'));
+    assert.ok(codexCmd.args.includes('--ephemeral'));
+    assert.match(codexCmd.args[codexCmd.args.length - 1], /sys/);
+    assert.match(codexCmd.args[codexCmd.args.length - 1], /test prompt/);
+
+    const codexParsed = liveAbMod.parseHostJsonOutput(
+      'codex',
+      [
+        JSON.stringify({ type: 'thread.started', thread_id: 't1' }),
+        JSON.stringify({ type: 'turn.started' }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: { id: 'm1', type: 'agent_message', text: 'codex done' },
+        }),
+        JSON.stringify({
+          type: 'turn.completed',
+          usage: { input_tokens: 900, cached_input_tokens: 300, output_tokens: 120 },
+        }),
+      ].join('\n'),
+    );
+    assert.equal(codexParsed.resultText, 'codex done');
+    assert.equal(codexParsed.isError, false);
+    assert.equal(codexParsed.numTurns, 1);
+    assert.equal(codexParsed.inputTokens, 900);
+    assert.equal(codexParsed.cacheReadInputTokens, 300);
+    assert.equal(codexParsed.outputTokens, 120);
+
+    assert.match(liveAbMod.TURN_ROUTING_INSTRUCTIONS, /batch_search/);
+    assert.match(liveAbMod.TURN_ROUTING_INSTRUCTIONS, /batch_outline/);
+    assert.match(liveAbMod.TURN_ROUTING_INSTRUCTIONS, /batch_read/);
+    assert.match(liveAbMod.TURN_ROUTING_INSTRUCTIONS, /batch_edit/);
+    assert.match(liveAbMod.TURN_ROUTING_INSTRUCTIONS, /batch_check/);
+
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-codex-home-'));
+    try {
+      const srcCodex = path.join(tmpBase, 'src-codex');
+      const targetTurnless = path.join(tmpBase, 'dst-turnless');
+      const targetControl = path.join(tmpBase, 'dst-control');
+      fs.mkdirSync(srcCodex, { recursive: true });
+      fs.writeFileSync(path.join(srcCodex, 'auth.json'), '{"tokens":{"access":"demo"}}', 'utf8');
+
+      liveAbMod.prepareIsolatedCodexHome({
+        sourceCodexHome: srcCodex,
+        targetCodexHome: targetTurnless,
+        serverEntryPath: '/opt/turnless/server.mjs',
+      });
+      assert.equal(fs.readFileSync(path.join(targetTurnless, 'auth.json'), 'utf8'), '{"tokens":{"access":"demo"}}');
+      assert.match(fs.readFileSync(path.join(targetTurnless, 'config.toml'), 'utf8'), /\[mcp_servers\.turnless\]/);
+
+      liveAbMod.prepareIsolatedCodexHome({
+        sourceCodexHome: srcCodex,
+        targetCodexHome: targetControl,
+      });
+      assert.equal(fs.existsSync(path.join(targetControl, 'auth.json')), true);
+      assert.equal(fs.existsSync(path.join(targetControl, 'config.toml')), false);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 });

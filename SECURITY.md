@@ -2,10 +2,10 @@
 
 ## Scope & Threat Model
 
-`turnless` runs locally over stdio as an MCP server on behalf of your AI coding host (Claude Code, Cursor, or OMP). Because `run_checks` and `apply_edits.verify` execute shell commands outside the host's built-in Bash hooks, `turnless` enforces defense-in-depth locally:
+`turnless` runs locally over stdio as an MCP server on behalf of your AI coding host (Claude Code, Cursor, OMP, Antigravity, Codex, DeepSeek Harness, Gemini CLI, or OpenCode). Because `batch_check` and `batch_edit.verify` execute shell commands outside the host's built-in Bash hooks, `turnless` enforces defense-in-depth locally:
 
 1. **Workspace Boundary Containment (`resolveSafePath`)**
-   - Every file path and sub-`cwd` in `batch_search`, `outline`, `read_ranges`, `apply_edits`, and `run_checks` is resolved against `realpath(cwd)` — walking up to the deepest existing ancestor for new files — so `..`, external absolute paths, UNC escapes, and symlinks/junctions pointing outside `cwd` are rejected before any read or write.
+   - Every file path and sub-`cwd` in `batch_search`, `batch_outline`, `batch_read`, `batch_edit`, and `batch_check` is resolved against `realpath(cwd)` — walking up to the deepest existing ancestor for new files — so `..`, external absolute paths, UNC escapes, and symlinks/junctions pointing outside `cwd` are rejected before any read or write.
 2. **Default Command Deny List (`checkCommandSafety`)**
    - Fail-closed regex rules block destructive filesystem wipes (`rm -rf`, `del /s`, `rd /s`, `Remove-Item -Recurse -Force`), disk formatting (`mkfs`, `dd of=/dev/`, `format`), privilege escalation (`sudo`, `su`, `doas`, `runas`), `chmod 777`, system power/kill commands, outward or destructive git (`git push`, `git reset --hard`, `git clean -f`, `git branch -D`), outward package/repo actions (`npm publish`, `gh repo delete`), remote pipe-to-shell (`curl ... | sh`, `iwr ... | iex`), `eval`/`Invoke-Expression`, destructive SQL (`DROP DATABASE`, `DROP TABLE`, `TRUNCATE TABLE`), and fork bombs.
    - `TURNLESS_EXTRA_DENY` allows appending custom deny patterns (newlines or `;;`-separated). Invalid custom patterns fail closed.

@@ -100,6 +100,80 @@ before(async () => {
     ].join('\n'),
   );
 
+  // Add extra TypeScript fixtures for outline accuracy & symbol resolution
+  fs.writeFileSync(
+    path.join(workspaceDir, 'src/complex.ts'),
+    [
+      'export interface ScanOptions {',
+      '  strict?: boolean;',
+      '}',
+      '',
+      'export function findBraceBlockEnd(',
+      '  lines: string[],',
+      '  startIdx: number,',
+      '  opts: ScanOptions = {},',
+      '): {',
+      '  ok: true;',
+      '  endLine: number;',
+      '} | {',
+      '  ok: false;',
+      '  error: string;',
+      '} {',
+      '  if (lines.length === 0) {',
+      '    return { ok: false, error: "empty" };',
+      '  }',
+      '  return { ok: true, endLine: startIdx + lines.length };',
+      '}',
+      '',
+      'export class AlphaRunner {',
+      '  run(',
+      '    config: { dry?: boolean } = {},',
+      '  ): number {',
+      '    return config.dry ? 0 : 1;',
+      '  }',
+      '}',
+      '',
+      'export class BetaRunner {',
+      '  run(label: string): string {',
+      '    return label;',
+      '  }',
+      '}',
+      '',
+      'export const CONFIG = {',
+      '  handler: (x: number) => {',
+      '    return x + 1;',
+      '  },',
+      '  extra: true,',
+      '};',
+      '',
+      'export function makeChecker(): () => { ok: boolean } {',
+      '  return () => ({ ok: true });',
+      '}',
+    ].join('\n'),
+  );
+
+  fs.writeFileSync(
+    path.join(workspaceDir, 'docs/changelog-sample.md'),
+    [
+      '# Changelog',
+      '',
+      '## v0.2.0',
+      'Multi-harness release.',
+      '',
+      '## v0.1.0',
+      'Initial release.',
+    ].join('\n'),
+  );
+
+  fs.writeFileSync(
+    path.join(workspaceDir, 'src/typed-arrows.ts'),
+    [
+      'export const typedChecker: (x: number) => { ok: boolean } = (x) => {',
+      '  return { ok: x > 0 };',
+      '};',
+    ].join('\n'),
+  );
+
   fs.writeFileSync(
     path.join(workspaceDir, 'src/notes.txt'),
     [
@@ -188,6 +262,8 @@ before(async () => {
   const oldTime = new Date('2024-01-01T00:00:00Z');
   const newTime = new Date('2026-06-01T00:00:00Z');
   fs.utimesSync(path.join(workspaceDir, 'src/notes.txt'), oldTime, oldTime);
+  fs.utimesSync(path.join(workspaceDir, 'src/complex.ts'), oldTime, oldTime);
+  fs.utimesSync(path.join(workspaceDir, 'src/typed-arrows.ts'), oldTime, oldTime);
   fs.utimesSync(path.join(workspaceDir, 'src/sample.ts'), newTime, newTime);
 
   // Initialize git repo in workspaceDir
@@ -347,9 +423,41 @@ describe('batch_search tool', () => {
     assert.equal(defaultTypeRes.isError, undefined);
     assert.match(textOf(defaultTypeRes), /src\/notes\.txt/);
   });
+
+  it('supports case-insensitive glob and path-only fuzzy search with basename priority', async () => {
+    const globCase = await batchSearchTool.handler(
+      {
+        queries: [
+          { type: 'glob', pattern: 'SRC/*.TS', caseSensitive: true },
+          { type: 'glob', pattern: 'SRC/*.TS', caseSensitive: false },
+        ],
+      },
+      workspaceDir,
+    );
+    assert.equal(globCase.isError, undefined);
+    const globOut = textOf(globCase);
+    assert.match(globOut, /## \[1\] glob: SRC\/\*\.TS\n\(no matches\)/);
+    assert.match(globOut, /## \[2\] glob: SRC\/\*\.TS\n[\s\S]*src\/sample\.ts/);
+
+    const fuzzyRes = await batchSearchTool.handler(
+      {
+        queries: [
+          { type: 'fuzzy', pattern: 'sample', maxResults: 2 },
+          { type: 'fuzzy', pattern: 'setjson' },
+          { type: 'fuzzy', pattern: 'ts', maxResults: 1 },
+        ],
+      },
+      workspaceDir,
+    );
+    assert.equal(fuzzyRes.isError, undefined);
+    const fuzzyOut = textOf(fuzzyRes);
+    assert.match(fuzzyOut, /## \[1\] fuzzy: sample\nsrc\/sample\.ts/);
+    assert.match(fuzzyOut, /## \[2\] fuzzy: setjson\nconfig\/settings\.json/);
+    assert.match(fuzzyOut, /## \[3\] fuzzy: ts\n[^\n]+\n\.\.\. \(\+\d+ more matches\)/);
+  });
 });
 
-describe('outline tool', () => {
+describe('batch_outline tool', () => {
   it('extracts symbols and line ranges for TS, Python, Markdown, JSON, and YAML', async () => {
     const res = await outlineTool.handler(
       {
@@ -418,9 +526,20 @@ describe('outline tool', () => {
     assert.equal(res.isError, undefined);
     assert.match(textOf(res), /class AccountService \[19-30\]/);
   });
+
+  it('accurately spans functions with default = {}, multi-line signatures, and inline union return types', async () => {
+    const res = await outlineTool.handler({ path: 'src/complex.ts' }, workspaceDir);
+    assert.equal(res.isError, undefined);
+    const out = textOf(res);
+    assert.match(out, /function findBraceBlockEnd\(\.\.\.\) \[5-20\]/);
+    assert.match(out, /class AlphaRunner \[22-28\]/);
+    assert.match(out, /  method run\(\.\.\.\) \[23-27\]/);
+    assert.match(out, /class BetaRunner \[30-34\]/);
+    assert.match(out, /  method run\(label: string\) \[31-33\]/);
+  });
 });
 
-describe('read_ranges tool', () => {
+describe('batch_read tool', () => {
   it('reads multiple files via structured files and shorthand specs', async () => {
     const res = await readRangesTool.handler(
       {
@@ -491,5 +610,75 @@ describe('read_ranges tool', () => {
     );
     assert.equal(lineRes.isError, undefined);
     assert.match(textOf(lineRes), /15 \| export const makeGreeting/);
+  });
+
+  it('resolves symbols cleanly, reports ambiguity, and suggests closest symbols when missing', async () => {
+    const singleRes = await readRangesTool.handler(
+      {
+        files: [
+          {
+            path: 'src/complex.ts',
+            symbols: ['findBraceBlockEnd', 'AlphaRunner.run'],
+            ranges: [[1, 3]],
+          },
+        ],
+      },
+      workspaceDir,
+    );
+    assert.equal(singleRes.isError, undefined);
+    const out = textOf(singleRes);
+    assert.match(out, /=== src\/complex\.ts:5-20 \(of 45 lines\) \(function findBraceBlockEnd\) ===/);
+    assert.match(out, /20 \| \}/);
+    assert.match(out, /=== src\/complex\.ts:23-27 \(of 45 lines\) \(method AlphaRunner\.run\) ===/);
+    assert.match(out, /26 \|     return config\.dry \? 0 : 1;/);
+    assert.match(out, /=== src\/complex\.ts:1-3 \(of 45 lines\) ===/);
+
+    const ambigAndMissing = await readRangesTool.handler(
+      {
+        path: 'src/complex.ts',
+        symbols: ['run', 'findBraceBlokEnd'],
+      },
+      workspaceDir,
+    );
+    assert.equal(ambigAndMissing.isError, undefined);
+    const errOut = textOf(ambigAndMissing);
+    assert.match(errOut, /\[ambiguous symbol "run": 2 matches — method AlphaRunner\.run \[23-27\], method BetaRunner\.run \[31-33\]/);
+    assert.match(errOut, /\[symbol "findBraceBlokEnd" not found in src\/complex\.ts; closest: findBraceBlockEnd \[5-20\]/);
+
+    const edgeOutline = await outlineTool.handler({ paths: ['src/complex.ts'] }, workspaceDir);
+    assert.equal(edgeOutline.isError, undefined);
+    const edgeOut = textOf(edgeOutline);
+    assert.match(edgeOut, /const CONFIG \[36-41\]/);
+    assert.match(edgeOut, /function makeChecker\(\) \[43-45\]/);
+
+    const edgeRead = await readRangesTool.handler(
+      {
+        files: [
+          { path: 'src/complex.ts', symbols: ['CONFIG', 'makeChecker'] },
+          { path: 'docs/changelog-sample.md', symbols: ['v0.2.0'] },
+        ],
+      },
+      workspaceDir,
+    );
+    assert.equal(edgeRead.isError, undefined);
+    const edgeReadOut = textOf(edgeRead);
+    assert.match(edgeReadOut, /=== src\/complex\.ts:36-41 \(of 45 lines\) \(const CONFIG\) ===/);
+    assert.match(edgeReadOut, /40 \|   extra: true,/);
+    assert.match(edgeReadOut, /=== src\/complex\.ts:43-45 \(of 45 lines\) \(function makeChecker\) ===/);
+    assert.match(edgeReadOut, /44 \|   return \(\) => \(\{ ok: true \}\);/);
+    assert.match(edgeReadOut, /=== docs\/changelog-sample\.md:3-4 \(of 7 lines\) \(h2 Changelog\.v0\.2\.0\) ===/);
+    assert.match(edgeReadOut, /Multi-harness release\./);
+
+    const typedOutline = await outlineTool.handler({ paths: ['src/typed-arrows.ts'] }, workspaceDir);
+    assert.equal(typedOutline.isError, undefined);
+    assert.match(textOf(typedOutline), /function typedChecker\b.*\[1-3\]/);
+
+    const typedRead = await readRangesTool.handler(
+      { path: 'src/typed-arrows.ts', symbols: ['typedChecker'] },
+      workspaceDir,
+    );
+    assert.equal(typedRead.isError, undefined);
+    assert.match(textOf(typedRead), /=== src\/typed-arrows\.ts:1-3 \(of 3 lines\) \(function typedChecker\) ===/);
+    assert.match(textOf(typedRead), /2 \|   return \{ ok: x > 0 \};/);
   });
 });

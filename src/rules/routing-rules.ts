@@ -1,23 +1,25 @@
-export type RoutingHost = 'claude' | 'cursor' | 'omp';
+import type { CanonicalHost } from '../adapters/shared.js';
+
+export type RoutingHost = CanonicalHost;
 
 const ROUTING_BODY = `# turnless MCP Tool Routing
 
 Use \`turnless\` MCP tools to cut tool turns and token overhead while keeping outputs bounded:
 
-- **\`batch_search\`**: Whenever you need >=2 text/regex searches, file globs, or read-only \`git\` queries (\`status\`, \`diff\`, \`log\`, \`show\`), combine them into a single \`batch_search\` call instead of serial searches. Start broad with \`outputMode: "files_with_matches"\` or \`"count"\`.
-- **\`outline\`**: Inspect symbols, headings, and line ranges on unfamiliar or large files (>200 lines) before reading code.
-- **\`read_ranges\`**: Fetch targeted line ranges across multiple files or slices in one call instead of reading entire files sequentially.
-- **\`apply_edits\`**: Apply multi-hunk or multi-file edits atomically in one call; pass \`verify\` to run a fast check right after writing.
-- **\`run_checks\`**: Run >=2 independent verification commands (typecheck, lint, tests) concurrently with compact output instead of serial shell calls.
+- **\`batch_search\`**: Whenever you need >=2 text/regex searches, file globs, fuzzy path lookups (\`type: "fuzzy"\`), or read-only \`git\` queries (\`status\`, \`diff\`, \`log\`, \`show\`), combine them into a single \`batch_search\` call instead of serial searches. Start broad with \`outputMode: "files_with_matches"\` or \`"count"\`.
+- **\`batch_outline\`**: Inspect symbols, headings, and 1-based \`[start-end]\` line ranges on unfamiliar or large files (>200 lines) across 1..40 files before reading code.
+- **\`batch_read\`**: Fetch targeted line ranges (\`files\` / \`specs\`) or named symbols (\`symbols: ["foo", "Class.method"]\`) across multiple files in one call instead of reading entire files sequentially.
+- **\`batch_edit\`**: Apply multi-hunk or multi-file edits atomically in one call; pass \`verify\` to run a fast check right after writing.
+- **\`batch_check\`**: Run >=2 independent verification commands (typecheck, lint, tests) concurrently with compact output instead of serial shell calls.
 - **Size caps**: Respect \`maxChars\` / \`maxResults\` defaults. When output is truncated, narrow the query, path, or line range rather than dumping whole files.
 
 ## Quick Schemas
 
-- \`batch_search\`: \`{ queries: [{ type?: "text"|"regex"|"glob"|"git", pattern, path?, glob?, outputMode?, maxResults? }], cwd?, maxChars? }\` (or top-level \`{ pattern, type? }\`)
-- \`outline\`: \`{ paths: ["src/a.ts", ...], cwd?, maxChars? }\` (or \`{ path: "src/a.ts" }\`)
-- \`read_ranges\`: \`{ files: [{ path, ranges: [[start, end]] }] }\` or \`{ specs: ["src/a.ts:1-20,50-80"] }\` (or \`{ path, startLine, endLine }\`)
-- \`apply_edits\`: \`{ edits: [{ path, hunks?: [{ target, replacement, startLine?, endLine?, replaceAll? }], create?, overwrite? }], dryRun?, verify? }\`
-- \`run_checks\`: \`{ commands: [{ name?, command, cwd?, timeoutSec? } | "npm test"], concurrency?, timeoutSec?, outputMode? }\`
+- \`batch_search\`: \`{ queries: [{ type?: "text"|"regex"|"glob"|"fuzzy"|"git", pattern, path?, glob?, caseSensitive?, outputMode?, maxResults? }], cwd?, maxChars? }\` (or top-level \`{ pattern, type? }\`)
+- \`batch_outline\`: \`{ paths: ["src/a.ts", ...], cwd?, maxChars? }\` (or \`{ path: "src/a.ts" }\`)
+- \`batch_read\`: \`{ files: [{ path, ranges?: [[start, end]], symbols?: ["fn", "Cls.m"] }] }\` or \`{ specs: ["src/a.ts:1-20,50-80"] }\` (or \`{ path, symbols|ranges|startLine, endLine }\`)
+- \`batch_edit\`: \`{ edits: [{ path, hunks?: [{ target, replacement, startLine?, endLine?, replaceAll? }], create?, overwrite? }], dryRun?, verify? }\`
+- \`batch_check\`: \`{ commands: [{ name?, command, cwd?, timeoutSec? } | "npm test"], concurrency?, timeoutSec?, outputMode? }\`
 `;
 
 const FRONTMATTER = [
@@ -40,6 +42,12 @@ export function renderRoutingRules(host: RoutingHost): string {
       return `${FRONTMATTER}${ROUTING_BODY}`;
     case 'claude':
       return `${CLAUDE_HEADER}${ROUTING_BODY}`;
+    case 'antigravity':
+    case 'codex':
+    case 'deepseek':
+    case 'gemini':
+    case 'opencode':
+      return ROUTING_BODY;
     default: {
       const exhaustive: never = host;
       throw new Error(`Unsupported routing rules host: ${String(exhaustive)}`);

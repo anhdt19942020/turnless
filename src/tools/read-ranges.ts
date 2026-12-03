@@ -3,14 +3,23 @@ import { capOutput, clampMaxChars } from '../core/budget.js';
 import { isBinaryBuffer } from '../core/fs-utils.js';
 import { resolveSafePath } from '../core/safety.js';
 import type { McpToolDefinition, ToolCallResult } from '../mcp/server.js';
+import { parseFileOutline, type OutlineEntry } from './outline.js';
 
 interface FileRangeRequest {
   path: string;
   ranges: Array<[number, number]>;
+  symbols: string[];
+}
+
+interface IndexedSymbol {
+  entry: OutlineEntry;
+  baseName: string;
+  qualifiedName: string;
 }
 
 const MAX_FILE_REQUESTS = 40;
 const MAX_RANGES_PER_FILE = 30;
+const MAX_SYMBOLS_PER_FILE = 30;
 const MAX_READ_FILE_BYTES = 8 * 1024 * 1024;
 const SPEC_RE = /^(.*):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/;
 
@@ -43,7 +52,7 @@ function parseSpecString(spec: string): { ok: true; req: FileRangeRequest } | { 
     }
   }
 
-  return { ok: true, req: { path: filePath, ranges } };
+  return { ok: true, req: { path: filePath, ranges, symbols: [] } };
 }
 
 function parseRangeList(
@@ -88,6 +97,27 @@ function parseRangeList(
   return { ok: true, ranges };
 }
 
+function parseSymbolList(
+  rawSymbols: unknown,
+  label: string,
+): { ok: true; symbols: string[] } | { ok: false; error: string } {
+  if (!Array.isArray(rawSymbols) || rawSymbols.length === 0) {
+    return { ok: false, error: `${label} must be a non-empty array of symbol strings` };
+  }
+  if (rawSymbols.length > MAX_SYMBOLS_PER_FILE) {
+    return { ok: false, error: `${label} exceeds max ${MAX_SYMBOLS_PER_FILE} symbols` };
+  }
+  const symbols: string[] = [];
+  for (let i = 0; i < rawSymbols.length; i++) {
+    const raw = rawSymbols[i];
+    if (typeof raw !== 'string' || raw.trim().length === 0) {
+      return { ok: false, error: `${label}[${i}] must be a non-empty string` };
+    }
+    symbols.push(raw.trim());
+  }
+  return { ok: true, symbols };
+}
+
 function normalizeRequests(args: Record<string, unknown>): {
   ok: true;
   requests: FileRangeRequest[];
@@ -99,7 +129,7 @@ function normalizeRequests(args: Record<string, unknown>): {
 
   if (args.files !== undefined) {
     if (!Array.isArray(args.files)) {
-      return { ok: false, error: 'files must be an array of { path, ranges }' };
+      return { ok: false, error: 'files must be an array of { path, ranges?, symbols? }' };
     }
     for (let i = 0; i < args.files.length; i++) {
       const item = args.files[i];
@@ -110,11 +140,28 @@ function normalizeRequests(args: Record<string, unknown>): {
       if (typeof obj.path !== 'string' || obj.path.trim().length === 0) {
         return { ok: false, error: `files[${i}].path must be a non-empty string` };
       }
-      const parsedRanges = parseRangeList(obj.ranges, `files[${i}].ranges`);
-      if (!parsedRanges.ok) {
-        return { ok: false, error: parsedRanges.error };
+      let ranges: Array<[number, number]> = [];
+      let symbols: string[] = [];
+      if (obj.ranges !== undefined) {
+        const parsedRanges = parseRangeList(obj.ranges, `files[${i}].ranges`);
+        if (!parsedRanges.ok) {
+          return { ok: false, error: parsedRanges.error };
+        }
+        ranges = parsedRanges.ranges;
       }
-      requests.push({ path: obj.path, ranges: parsedRanges.ranges });
+      if (obj.symbols !== undefined) {
+        const parsedSymbols = parseSymbolList(obj.symbols, `files[${i}].symbols`);
+        if (!parsedSymbols.ok) {
+          return { ok: false, error: parsedSymbols.error };
+        }
+        symbols = parsedSymbols.symbols;
+      } else if (typeof obj.symbol === 'string' && obj.symbol.trim().length > 0) {
+        symbols = [obj.symbol.trim()];
+      }
+      if (ranges.length === 0 && symbols.length === 0) {
+        return { ok: false, error: `files[${i}] must provide ranges and/or symbols` };
+      }
+      requests.push({ path: obj.path, ranges, symbols });
     }
   }
 
@@ -144,33 +191,51 @@ function normalizeRequests(args: Record<string, unknown>): {
     if (parsed.req.ranges.length > MAX_RANGES_PER_FILE) {
       return { ok: false, error: `specs[${i}] exceeds max ${MAX_RANGES_PER_FILE} ranges` };
     }
-    requests.push(parsed.req);
+    requests.push({ ...parsed.req, symbols: [] });
   }
 
   if (args.path !== undefined) {
     if (typeof args.path !== 'string' || args.path.trim().length === 0) {
       return { ok: false, error: 'path must be a non-empty string' };
     }
+    let ranges: Array<[number, number]> = [];
+    let symbols: string[] = [];
     if (args.ranges !== undefined) {
       const parsedRanges = parseRangeList(args.ranges, 'ranges');
       if (!parsedRanges.ok) {
         return { ok: false, error: parsedRanges.error };
       }
-      requests.push({ path: args.path, ranges: parsedRanges.ranges });
+      ranges = parsedRanges.ranges;
     } else if (args.startLine !== undefined || args.endLine !== undefined) {
       const start = args.startLine ?? 1;
       const end = args.endLine ?? start;
       if (typeof start !== 'number' || typeof end !== 'number' || !Number.isFinite(start) || !Number.isFinite(end)) {
         return { ok: false, error: 'startLine and endLine must be numbers' };
       }
-      requests.push({ path: args.path, ranges: [[Math.floor(start), Math.floor(end)]] });
-    } else {
-      return { ok: false, error: 'Provide ranges or startLine/endLine when using path' };
+      ranges = [[Math.floor(start), Math.floor(end)]];
     }
+
+    if (args.symbols !== undefined) {
+      const parsedSymbols = parseSymbolList(args.symbols, 'symbols');
+      if (!parsedSymbols.ok) {
+        return { ok: false, error: parsedSymbols.error };
+      }
+      symbols = parsedSymbols.symbols;
+    } else if (args.symbol !== undefined) {
+      if (typeof args.symbol !== 'string' || args.symbol.trim().length === 0) {
+        return { ok: false, error: 'symbol must be a non-empty string' };
+      }
+      symbols = [args.symbol.trim()];
+    }
+
+    if (ranges.length === 0 && symbols.length === 0) {
+      return { ok: false, error: 'Provide ranges, symbols/symbol, or startLine/endLine when using path' };
+    }
+    requests.push({ path: args.path, ranges, symbols });
   }
 
   if (requests.length === 0) {
-    return { ok: false, error: 'Provide files, specs/spec, or path with ranges/startLine/endLine' };
+    return { ok: false, error: 'Provide files, specs/spec, or path with ranges/symbols/startLine/endLine' };
   }
   if (requests.length > MAX_FILE_REQUESTS) {
     return { ok: false, error: `Too many file requests (${requests.length}); max is ${MAX_FILE_REQUESTS}` };
@@ -179,19 +244,88 @@ function normalizeRequests(args: Record<string, unknown>): {
   return { ok: true, requests };
 }
 
-function formatRangeBlock(relPath: string, lines: string[], rawStart: number, rawEnd: number): string {
+function extractSymbolBaseName(rawName: string): string {
+  // Strip Go receiver prefix like `(r *Router) Serve(...)`
+  const withoutReceiver = rawName.replace(/^\([^)]*\)\s+/, '');
+  // Strip trailing parameter signature `(a, b)` or `(...)` and generic `<T>`
+  const parenIdx = withoutReceiver.indexOf('(');
+  const noParams = parenIdx > 0 ? withoutReceiver.slice(0, parenIdx) : withoutReceiver;
+  const genericIdx = noParams.indexOf('<');
+  const noGenerics = genericIdx > 0 ? noParams.slice(0, genericIdx) : noParams;
+  return noGenerics.trim();
+}
+
+function indexOutlineSymbols(entries: OutlineEntry[]): IndexedSymbol[] {
+  const stack: Array<{ depth: number; name: string }> = [];
+  const indexed: IndexedSymbol[] = [];
+
+  for (const entry of entries) {
+    while (stack.length > 0 && stack[stack.length - 1]!.depth >= entry.depth) {
+      stack.pop();
+    }
+    const baseName = extractSymbolBaseName(entry.name);
+    const parent = stack[stack.length - 1];
+    const qualifiedName = parent ? `${parent.name}.${baseName}` : baseName;
+    indexed.push({ entry, baseName, qualifiedName });
+    stack.push({ depth: entry.depth, name: baseName });
+  }
+  return indexed;
+}
+
+function editDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const dp = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) dp[j] = j;
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0]!;
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j]!;
+      const cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
+      dp[j] = Math.min(dp[j]! + 1, dp[j - 1]! + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[n]!;
+}
+
+function findClosestSymbols(query: string, indexed: IndexedSymbol[], limit = 3): IndexedSymbol[] {
+  const qLower = query.toLowerCase();
+  const scored = indexed.map((sym) => {
+    const target = query.includes('.') ? sym.qualifiedName : sym.baseName;
+    const tLower = target.toLowerCase();
+    const dist = editDistance(qLower, tLower);
+    const maxLen = Math.max(qLower.length, tLower.length, 1);
+    let score = 1 - dist / maxLen;
+    if (tLower === qLower) score += 2;
+    else if (tLower.includes(qLower) || qLower.includes(tLower)) score += 0.5;
+    return { sym, score };
+  });
+  scored.sort((a, b) => b.score - a.score || a.sym.entry.startLine - b.sym.entry.startLine);
+  return scored.filter((s) => s.score >= 0.25).slice(0, limit).map((s) => s.sym);
+}
+
+function formatRangeBlock(
+  relPath: string,
+  lines: string[],
+  rawStart: number,
+  rawEnd: number,
+  label?: string,
+): string {
   const totalLines = lines.length;
+  const labelSuffix = label ? ` (${label})` : '';
   if (totalLines === 0) {
-    return `=== ${relPath}:${rawStart}-${rawEnd} ===\n[out of bounds: file is empty (0 lines)]`;
+    return `=== ${relPath}:${rawStart}-${rawEnd}${labelSuffix} ===\n[out of bounds: file is empty (0 lines)]`;
   }
 
   if (rawEnd < rawStart) {
-    return `=== ${relPath}:${rawStart}-${rawEnd} ===\n[invalid range: end (${rawEnd}) is less than start (${rawStart})]`;
+    return `=== ${relPath}:${rawStart}-${rawEnd}${labelSuffix} ===\n[invalid range: end (${rawEnd}) is less than start (${rawStart})]`;
   }
 
   const start = Math.max(1, rawStart);
   if (start > totalLines) {
-    return `=== ${relPath}:${rawStart}-${rawEnd} (of ${totalLines} lines) ===\n[out of bounds: requested start line ${start} > total lines ${totalLines}]`;
+    return `=== ${relPath}:${rawStart}-${rawEnd} (of ${totalLines} lines)${labelSuffix} ===\n[out of bounds: requested start line ${start} > total lines ${totalLines}]`;
   }
 
   const clampedEnd = Math.min(rawEnd, totalLines);
@@ -206,13 +340,51 @@ function formatRangeBlock(relPath: string, lines: string[], rawStart: number, ra
     formattedLines.push(`${num} | ${lines[ln - 1] ?? ''}`);
   }
 
-  return `=== ${relPath}:${start}-${clampedEnd}${clampedNote} ===\n${formattedLines.join('\n')}`;
+  return `=== ${relPath}:${start}-${clampedEnd}${clampedNote}${labelSuffix} ===\n${formattedLines.join('\n')}`;
+}
+
+function resolveSymbolBlock(
+  relPath: string,
+  lang: string,
+  lines: string[],
+  indexed: IndexedSymbol[],
+  query: string,
+): string {
+  const matches = indexed.filter((s) => s.baseName === query || s.qualifiedName === query);
+
+  if (matches.length === 1) {
+    const hit = matches[0]!;
+    return formatRangeBlock(
+      relPath,
+      lines,
+      hit.entry.startLine,
+      hit.entry.endLine,
+      `${hit.entry.kind} ${hit.qualifiedName}`,
+    );
+  }
+
+  if (matches.length > 1) {
+    const candidates = matches
+      .map((m) => `${m.entry.kind} ${m.qualifiedName} [${m.entry.startLine}-${m.entry.endLine}]`)
+      .join(', ');
+    return `=== ${relPath} (symbol: ${query}) ===\n[ambiguous symbol "${query}": ${matches.length} matches — ${candidates}; specify qualified name (e.g. "Class.method") or explicit ranges]`;
+  }
+
+  if (indexed.length === 0) {
+    return `=== ${relPath} (symbol: ${query}) ===\n[symbol "${query}" not found (no symbols detected in ${lang})]`;
+  }
+
+  const suggestions = findClosestSymbols(query, indexed);
+  const hint = suggestions.length > 0
+    ? `; closest: ${suggestions.map((s) => `${s.qualifiedName} [${s.entry.startLine}-${s.entry.endLine}]`).join(', ')}`
+    : '';
+  return `=== ${relPath} (symbol: ${query}) ===\n[symbol "${query}" not found in ${relPath}${hint}]`;
 }
 
 export const readRangesTool: McpToolDefinition = {
-  name: 'read_ranges',
+  name: 'batch_read',
   description:
-    'Read targeted 1-based line ranges across multiple files using structured `files` or shorthand `specs` ("path:1-20,50-80").',
+    'Read targeted 1-based line ranges or named symbols across multiple files in one call using structured `files`, shorthand `specs` ("path:1-20,50-80"), or `path` + `symbols`/`ranges`.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -235,8 +407,15 @@ export const readRangesTool: McpToolDefinition = {
                 items: { type: 'number' },
               },
             },
+            symbols: {
+              type: 'array',
+              minItems: 1,
+              maxItems: MAX_SYMBOLS_PER_FILE,
+              items: { type: 'string' },
+              description: 'Optional symbol names (e.g. "foo" or "Class.method") resolved via batch_outline parser',
+            },
           },
-          required: ['path', 'ranges'],
+          required: ['path'],
         },
       },
       specs: {
@@ -246,7 +425,7 @@ export const readRangesTool: McpToolDefinition = {
         description: 'Shorthand specs such as "src/a.ts:1-20,50-80"',
       },
       spec: { type: 'string', description: 'Single spec shorthand such as "src/a.ts:1-20"' },
-      path: { type: 'string', description: 'Single-file path shorthand (pair with ranges or startLine/endLine)' },
+      path: { type: 'string', description: 'Single-file path shorthand (pair with ranges, symbols/symbol, or startLine/endLine)' },
       ranges: {
         type: 'array',
         items: {
@@ -256,6 +435,12 @@ export const readRangesTool: McpToolDefinition = {
           items: { type: 'number' },
         },
       },
+      symbols: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Single-file symbol list shorthand (pair with path)',
+      },
+      symbol: { type: 'string', description: 'Single symbol name shorthand (pair with path)' },
       startLine: { type: 'number' },
       endLine: { type: 'number' },
       maxChars: { type: 'number', description: 'Optional character budget (200..32000, default 8000)' },
@@ -317,6 +502,14 @@ export const readRangesTool: McpToolDefinition = {
 
       const text = buf.toString('utf8');
       const lines = buf.length === 0 ? [] : text.split(/\r?\n/);
+
+      if (req.symbols.length > 0) {
+        const parsedOutline = parseFileOutline(absPath, text, lines);
+        const indexed = indexOutlineSymbols(parsedOutline.entries);
+        for (const sym of req.symbols) {
+          blocks.push(resolveSymbolBlock(relPath, parsedOutline.lang, lines, indexed, sym));
+        }
+      }
 
       for (const [start, end] of req.ranges) {
         blocks.push(formatRangeBlock(relPath, lines, start, end));

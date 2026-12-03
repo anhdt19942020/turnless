@@ -1,21 +1,33 @@
-import { TurnlessMcpServer } from './mcp/server.js';
-import { applyEditsTool } from './tools/apply-edits.js';
-import { batchSearchTool } from './tools/batch-search.js';
-import { outlineTool } from './tools/outline.js';
-import { readRangesTool } from './tools/read-ranges.js';
-import { runChecksTool } from './tools/run-checks.js';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { createTurnlessServer } from './mcp/create-server.js';
 
-export function createTurnlessServer(defaultCwd = process.cwd()): TurnlessMcpServer {
-  const server = new TurnlessMcpServer(defaultCwd);
-  server.registerTool(batchSearchTool);
-  server.registerTool(outlineTool);
-  server.registerTool(readRangesTool);
-  server.registerTool(applyEditsTool);
-  server.registerTool(runChecksTool);
-  return server;
+export { createTurnlessServer, type CreateServerOptions } from './mcp/create-server.js';
+
+function parseEntryCwd(argv: string[]): string {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--cwd' && typeof argv[i + 1] === 'string' && argv[i + 1]!.trim().length > 0) {
+      return argv[i + 1]!;
+    }
+    if (arg.startsWith('--cwd=') && arg.slice('--cwd='.length).trim().length > 0) {
+      return arg.slice('--cwd='.length);
+    }
+  }
+  return process.cwd();
 }
 
-const isEntrypoint = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').pop() ?? '');
-if (isEntrypoint || process.argv.includes('--stdio')) {
-  createTurnlessServer(process.cwd()).startStdio();
+function isMainEntry(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  const resolvedUrl = pathToFileURL(path.resolve(entry)).href;
+  return process.platform === 'win32'
+    ? import.meta.url.toLowerCase() === resolvedUrl.toLowerCase()
+    : import.meta.url === resolvedUrl;
+}
+
+if (isMainEntry() || process.argv.includes('--stdio')) {
+  createTurnlessServer(parseEntryCwd(process.argv), {
+    snapshotInstructions: process.argv.includes('--snapshot-instructions'),
+  }).startStdio();
 }

@@ -182,7 +182,7 @@ const DEFAULT_DENY_RULES: DenyRule[] = [
 ];
 
 /**
- * Fail-closed command safety check for `run_checks` and `apply_edits.verify`.
+ * Fail-closed command safety check for `batch_check` and `batch_edit.verify`.
  */
 export function checkCommandSafety(command: string): CommandSafetyResult {
   if (typeof command !== 'string' || command.trim().length === 0) {
@@ -449,4 +449,30 @@ export function validateReadOnlyGitArgs(rawArgs: string): GitArgsValidation {
   }
 
   return { ok: true, args };
+}
+
+/**
+ * Validate and resolve an optional `cwd` parameter within the workspace boundary.
+ */
+export function resolveRootCwd(
+  rawCwd: unknown,
+  defaultCwd: string,
+): { ok: true; cwd: string } | { ok: false; error: string } {
+  if (rawCwd === undefined) {
+    const check = resolveSafePath(defaultCwd, '.');
+    if (!check.ok) return { ok: false, error: check.error };
+    if (!fs.existsSync(check.resolved) || !fs.statSync(check.resolved).isDirectory()) {
+      return { ok: false, error: `Workspace cwd is not a directory: ${defaultCwd}` };
+    }
+    return { ok: true, cwd: check.resolved };
+  }
+  if (typeof rawCwd !== 'string' || rawCwd.trim().length === 0) {
+    return { ok: false, error: 'cwd must be a non-empty string' };
+  }
+  const check = resolveSafePath(defaultCwd, rawCwd);
+  if (!check.ok) return { ok: false, error: check.error };
+  if (!fs.existsSync(check.resolved) || !fs.statSync(check.resolved).isDirectory()) {
+    return { ok: false, error: `cwd is not an existing directory: ${rawCwd}` };
+  }
+  return { ok: true, cwd: check.resolved };
 }

@@ -5,12 +5,17 @@ import { isBinaryBuffer } from '../core/fs-utils.js';
 import { resolveSafePath } from '../core/safety.js';
 import type { McpToolDefinition, ToolCallResult } from '../mcp/server.js';
 
-interface OutlineEntry {
+export interface OutlineEntry {
   kind: string;
   name: string;
   startLine: number;
   endLine: number;
   depth: number;
+}
+
+export interface ParsedOutline {
+  lang: string;
+  entries: OutlineEntry[];
 }
 
 const MAX_PATHS = 40;
@@ -19,6 +24,69 @@ const MAX_OUTLINE_FILE_BYTES = 4 * 1024 * 1024;
 interface BraceScanOptions {
   hashComments?: boolean;
   backtickStrings?: boolean;
+  expectParenHeader?: boolean;
+  isArrowFunction?: boolean;
+  startCol?: number;
+}
+
+const TYPE_PREFIX_TOKENS = new Set([':', '|', '&', '<', ',', '[', '?']);
+
+/**
+ * Locate the top-level assignment `=` in a TS/JS declaration suffix, skipping type
+ * annotations (`(...)`, `{...}`, `[...]`, `<...>`) and `=>` / comparison operators.
+ */
+function findTopLevelAssignmentIndex(text: string): number {
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let angleDepth = 0;
+  let quote: '"' | "'" | '`' | null = null;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    const prev = i > 0 ? text[i - 1]! : '';
+    const next = text[i + 1] ?? '';
+
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '=' && next === '>') {
+      i++;
+      continue;
+    }
+    if (ch === '(') parenDepth++;
+    else if (ch === ')' && parenDepth > 0) parenDepth--;
+    else if (ch === '{') braceDepth++;
+    else if (ch === '}' && braceDepth > 0) braceDepth--;
+    else if (ch === '[') bracketDepth++;
+    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+    else if (ch === '<') angleDepth++;
+    else if (ch === '>' && angleDepth > 0) angleDepth--;
+    else if (
+      ch === '='
+      && parenDepth === 0
+      && braceDepth === 0
+      && bracketDepth === 0
+      && angleDepth === 0
+      && next !== '='
+      && prev !== '!'
+      && prev !== '<'
+      && prev !== '>'
+    ) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 /**
@@ -28,13 +96,25 @@ interface BraceScanOptions {
 function findBraceBlockEnd(lines: string[], startIdx: number, opts: BraceScanOptions = {}): number {
   let braceDepth = 0;
   let parenDepth = 0;
+  let typeBraceDepth = 0;
   let seenOpenBrace = false;
+  let seenParamOpen = false;
+  let seenParamClose = !opts.expectParenHeader;
+  let inReturnType = false;
+  let lastSigToken = '';
+  let prevSigToken = '';
   let quote: '"' | "'" | '`' | null = null;
   let inBlockComment = false;
 
+  const pushToken = (tok: string): void => {
+    prevSigToken = lastSigToken;
+    lastSigToken = tok;
+  };
+
   for (let i = startIdx; i < lines.length; i++) {
     const line = lines[i]!;
-    for (let c = 0; c < line.length; c++) {
+    const initialCol = i === startIdx ? (opts.startCol ?? 0) : 0;
+    for (let c = initialCol; c < line.length; c++) {
       const ch = line[c]!;
       const next = line[c + 1] ?? '';
 
@@ -71,41 +151,95 @@ function findBraceBlockEnd(lines: string[], startIdx: number, opts: BraceScanOpt
 
       if (ch === '"' || ch === "'" || (opts.backtickStrings && ch === '`')) {
         quote = ch as '"' | "'" | '`';
+        pushToken(ch);
+        continue;
+      }
+
+      if (typeBraceDepth > 0) {
+        if (ch === '{') {
+          typeBraceDepth++;
+        } else if (ch === '}') {
+          typeBraceDepth--;
+          if (typeBraceDepth === 0) {
+            pushToken('}');
+          }
+        }
         continue;
       }
 
       if (ch === '(' || ch === '[') {
+        if (ch === '(' && opts.expectParenHeader && !seenParamClose && parenDepth === 0) {
+          seenParamOpen = true;
+        }
         parenDepth++;
+        pushToken(ch);
         continue;
       }
       if (ch === ')' || ch === ']') {
-        if (parenDepth > 0) parenDepth--;
+        if (parenDepth > 0) {
+          parenDepth--;
+          if (ch === ')' && opts.expectParenHeader && seenParamOpen && !seenParamClose && parenDepth === 0) {
+            seenParamClose = true;
+          }
+        }
+        pushToken(ch);
+        continue;
+      }
+
+      if (ch === ':' && opts.expectParenHeader && seenParamClose && !seenOpenBrace && parenDepth === 0) {
+        inReturnType = true;
+        pushToken(ch);
         continue;
       }
 
       if (ch === '{') {
+        // Ignore braces inside parameter lists, pre-parameter generics, or post-param type literals.
+        if (parenDepth > 0 || (opts.expectParenHeader && !seenParamClose)) {
+          pushToken(ch);
+          continue;
+        }
+        const isArrowReturnTypeArrow = !opts.isArrowFunction && inReturnType && prevSigToken === '=' && lastSigToken === '>';
+        if (opts.expectParenHeader && !seenOpenBrace && (TYPE_PREFIX_TOKENS.has(lastSigToken) || isArrowReturnTypeArrow)) {
+          typeBraceDepth = 1;
+          pushToken(ch);
+          continue;
+        }
         seenOpenBrace = true;
+        inReturnType = false;
         braceDepth++;
+        pushToken(ch);
         continue;
       }
 
       if (ch === '}') {
+        if (parenDepth > 0 || (opts.expectParenHeader && !seenParamClose)) {
+          pushToken(ch);
+          continue;
+        }
         if (braceDepth > 0) {
           braceDepth--;
           if (seenOpenBrace && braceDepth === 0) {
             return i + 1;
           }
         }
+        pushToken(ch);
         continue;
       }
 
       if (ch === ';' && !seenOpenBrace && braceDepth === 0 && parenDepth === 0) {
         return i + 1;
       }
+
+      if (!/\s/.test(ch)) {
+        pushToken(ch);
+      }
     }
 
     // Handle single-line TS/JS declarations without braces or semicolons (ASI).
-    if (!seenOpenBrace && braceDepth === 0 && parenDepth === 0 && !inBlockComment && !quote) {
+    if (!seenOpenBrace && braceDepth === 0 && parenDepth === 0 && typeBraceDepth === 0 && !inBlockComment && !quote) {
+      if (opts.expectParenHeader && !seenParamClose) {
+        continue;
+      }
       const trimmed = line.trim();
       const nextLine = lines[i + 1]?.trim() ?? '';
       const continues =
@@ -114,6 +248,7 @@ function findBraceBlockEnd(lines: string[], startIdx: number, opts: BraceScanOpt
         trimmed.endsWith('&') ||
         trimmed.endsWith(',') ||
         trimmed.endsWith('(') ||
+        trimmed.endsWith(':') ||
         trimmed.endsWith('=>') ||
         nextLine.startsWith('|') ||
         nextLine.startsWith('&') ||
@@ -151,12 +286,13 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
     const depth = containerEndStack.length;
 
     if (depth === 0) {
-      const fnMatch = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*(\*?)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*(\([^)]*\))?/.exec(trimmed);
+      const fnMatch = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*(\*?)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*(\([^)]*\)|\()?/.exec(trimmed);
       if (fnMatch) {
-        const endLine = findBraceBlockEnd(lines, i, { backtickStrings: true });
+        const endLine = findBraceBlockEnd(lines, i, { backtickStrings: true, expectParenHeader: true });
+        const paramSig = fnMatch[3] === '(' ? '(...)' : (fnMatch[3] ?? '()');
         entries.push({
           kind: 'function',
-          name: `${fnMatch[2]}${fnMatch[3] ?? '()'}`,
+          name: `${fnMatch[2]}${paramSig}`,
           startLine: lineNum,
           endLine,
           depth: 0,
@@ -224,8 +360,26 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
 
       const constMatch = /^export\s+(?:default\s+)?(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
       if (constMatch) {
-        const endLine = findBraceBlockEnd(lines, i, { backtickStrings: true });
-        const isArrow = /=>/.test(trimmed) || (endLine > lineNum && /=>/.test(lines.slice(i, Math.min(i + 4, endLine)).join(' ')));
+        const afterName = trimmed.slice(constMatch[0].length);
+        const eqIdx = findTopLevelAssignmentIndex(afterName);
+        const rhsTrimmed = eqIdx !== -1 ? afterName.slice(eqIdx + 1).trim() : '';
+        const isContainerLiteral = rhsTrimmed.startsWith('{') || rhsTrimmed.startsWith('[');
+        const looksLikeArrowHeader =
+          !isContainerLiteral
+          && /^(?:async\s*)?(?:\(|[A-Za-z_$][A-Za-z0-9_$]*\s*=>|<)/.test(rhsTrimmed);
+        const hasParenHeader = looksLikeArrowHeader && /^(?:async\s*)?(?:<[^>]*>\s*)?\(/.test(rhsTrimmed);
+        const rawLine = lines[i]!;
+        const startCol = eqIdx !== -1
+          ? Math.max(0, rawLine.indexOf(trimmed) + constMatch[0].length + eqIdx + 1)
+          : 0;
+        const endLine = findBraceBlockEnd(lines, i, {
+          backtickStrings: true,
+          expectParenHeader: hasParenHeader,
+          isArrowFunction: looksLikeArrowHeader,
+          startCol,
+        });
+        const isArrow = looksLikeArrowHeader
+          && (/=>/.test(rhsTrimmed) || (endLine > lineNum && /=>/.test(lines.slice(i, Math.min(i + 4, endLine)).join(' '))));
         entries.push({
           kind: isArrow ? 'function' : constMatch[1]!,
           name: constMatch[2]!,
@@ -237,15 +391,16 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
         continue;
       }
     } else {
-      // Inside a class body: detect methods while skipping control-flow keywords.
-      const methodMatch = /^(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*(\*?)\s*([A-Za-z_$#][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*(\([^)]*\))(?:\s*:\s*[^={;]+)?\s*(?:\{|;)/.exec(trimmed);
+      // Inside a class body: detect methods (including multi-line signatures) while skipping control-flow keywords.
+      const methodMatch = /^(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*(\*?)\s*([A-Za-z_$#][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*(\([^)]*\)|\()/.exec(trimmed);
       if (methodMatch) {
         const name = methodMatch[2]!;
-        if (!['if', 'for', 'while', 'switch', 'catch', 'return', 'throw', 'new'].includes(name)) {
-          const endLine = findBraceBlockEnd(lines, i, { backtickStrings: true });
+        if (!['if', 'for', 'while', 'switch', 'catch', 'return', 'throw', 'new', 'super'].includes(name)) {
+          const endLine = findBraceBlockEnd(lines, i, { backtickStrings: true, expectParenHeader: true });
+          const paramSig = methodMatch[3] === '(' ? '(...)' : methodMatch[3]!;
           entries.push({
             kind: 'method',
-            name: `${name}${methodMatch[3]!}`,
+            name: `${name}${paramSig}`,
             startLine: lineNum,
             endLine,
             depth,
@@ -381,7 +536,7 @@ function parseGoOutline(lines: string[]): OutlineEntry[] {
     const trimmed = lines[i]!.trim();
     const funcMatch = /^func\s+(?:(\([^)]+\))\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*(\([^)]*\))/.exec(trimmed);
     if (funcMatch) {
-      const endLine = findBraceBlockEnd(lines, i, { backtickStrings: true });
+      const endLine = findBraceBlockEnd(lines, i, { backtickStrings: true, expectParenHeader: true });
       const recv = funcMatch[1] ? `${funcMatch[1]} ` : '';
       entries.push({
         kind: funcMatch[1] ? 'method' : 'func',
@@ -433,7 +588,7 @@ function parseRustOutline(lines: string[]): OutlineEntry[] {
     const depth = containerEndStack.length;
     const fnMatch = /^(?:pub(?:\s*\([^)]+\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]+"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*(\([^)]*\))?/.exec(trimmed);
     if (fnMatch) {
-      const endLine = findBraceBlockEnd(lines, i);
+      const endLine = findBraceBlockEnd(lines, i, { expectParenHeader: true });
       entries.push({
         kind: depth > 0 ? 'method' : 'fn',
         name: `${fnMatch[1]}${fnMatch[2] ?? '()'}`,
@@ -507,7 +662,7 @@ function parseJavaCsharpPhpOutline(lines: string[], isPhp: boolean): OutlineEntr
     if (isPhp) {
       const phpFn = /^(?:(?:public|private|protected|static|final|abstract)\s+)*function\s+&?\s*([A-Za-z_][A-Za-z0-9_]*)\s*(\([^)]*\))/.exec(trimmed);
       if (phpFn) {
-        const endLine = findBraceBlockEnd(lines, i, { hashComments: true });
+        const endLine = findBraceBlockEnd(lines, i, { hashComments: true, expectParenHeader: true });
         entries.push({
           kind: depth > 0 ? 'method' : 'function',
           name: `${phpFn[1]}${phpFn[2]!}`,
@@ -523,7 +678,7 @@ function parseJavaCsharpPhpOutline(lines: string[], isPhp: boolean): OutlineEntr
       if (methodMatch) {
         const name = methodMatch[1]!;
         if (!['if', 'for', 'foreach', 'while', 'switch', 'catch', 'using', 'lock', 'return'].includes(name)) {
-          const endLine = findBraceBlockEnd(lines, i);
+          const endLine = findBraceBlockEnd(lines, i, { expectParenHeader: true });
           entries.push({
             kind: 'method',
             name: `${name}${methodMatch[2]!}`,
@@ -889,8 +1044,15 @@ function detectLanguageAndParse(filePath: string, text: string, lines: string[])
   }
 }
 
+/**
+ * Parse structural symbol/section outlines for a single file.
+ */
+export function parseFileOutline(filePath: string, text: string, lines: string[]): ParsedOutline {
+  return detectLanguageAndParse(filePath, text, lines);
+}
+
 export const outlineTool: McpToolDefinition = {
-  name: 'outline',
+  name: 'batch_outline',
   description:
     'Extract structural symbol/section outlines with 1-based [start-end] line ranges for 1 to 40 files.',
   inputSchema: {

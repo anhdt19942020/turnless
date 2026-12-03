@@ -14,11 +14,16 @@ let tempRoot = '';
 let tempDistDir = '';
 let cliPath = '';
 
-async function runCli(args, { cwd = ROOT_DIR, homeDir } = {}) {
+async function runCli(args, { cwd = ROOT_DIR, homeDir, extraEnv } = {}) {
   const env = { ...process.env };
   if (homeDir) {
     env.HOME = homeDir;
     env.USERPROFILE = homeDir;
+    delete env.CODEX_HOME;
+    delete env.DSH_HOME;
+  }
+  if (extraEnv) {
+    Object.assign(env, extraEnv);
   }
   try {
     const { stdout, stderr } = await execFileAsync(process.execPath, [cliPath, ...args], {
@@ -81,6 +86,18 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
         outfile: path.join(tempDistDir, 'cursor-session-start.mjs'),
       },
       {
+        entryPoints: [path.join(ROOT_DIR, 'src/hooks/antigravity-session-start.ts')],
+        outfile: path.join(tempDistDir, 'antigravity-session-start.mjs'),
+      },
+      {
+        entryPoints: [path.join(ROOT_DIR, 'src/hooks/codex-session-start.ts')],
+        outfile: path.join(tempDistDir, 'codex-session-start.mjs'),
+      },
+      {
+        entryPoints: [path.join(ROOT_DIR, 'src/hooks/gemini-session-start.ts')],
+        outfile: path.join(tempDistDir, 'gemini-session-start.mjs'),
+      },
+      {
         entryPoints: [path.join(ROOT_DIR, 'src/snapshot/snapshot.ts')],
         outfile: path.join(tempDistDir, 'snapshot-lib.mjs'),
       },
@@ -111,11 +128,12 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
   it('supports CLI --version, --help, snapshot, and fails cleanly on invalid arguments', async () => {
     const ver = await runCli(['--version']);
     assert.equal(ver.exitCode, 0);
-    assert.equal(ver.stdout.trim(), '0.1.0');
+    assert.equal(ver.stdout.trim(), '0.2.0');
 
     const help = await runCli(['--help']);
     assert.equal(help.exitCode, 0);
     assert.match(help.stdout, /turnless install/);
+    assert.match(help.stdout, /antigravity.*codex.*deepseek.*gemini.*opencode/);
 
     const snap = await runCli(['snapshot', '--cwd', ROOT_DIR]);
     assert.equal(snap.exitCode, 0);
@@ -124,6 +142,7 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
     const badHost = await runCli(['install', '--host', 'unknown']);
     assert.notEqual(badHost.exitCode, 0);
     assert.match(badHost.stderr, /Invalid or missing --host/);
+    assert.match(badHost.stderr, /antigravity/);
   });
 
   it('claude: dry-run, install, doctor, idempotent re-install, and uninstall preserve user config', async () => {
@@ -352,10 +371,37 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
     assert.equal(fs.existsSync(path.join(projectDir, '.cursor', 'hooks.json')), true);
     assert.equal(fs.existsSync(path.join(projectDir, '.cursor', 'rules', 'turnless.mdc')), true);
 
-    // Verify hooks fail-open (exit 0 with valid JSON) on malformed stdin
-    for (const [hookFile, expectedKey] of [
-      ['claude-session-start.mjs', 'hookSpecificOutput'],
-      ['cursor-session-start.mjs', 'additional_context'],
+    const cursorDoc = await runCli(
+      ['doctor', '--host', 'cursor', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(cursorDoc.exitCode, 0, cursorDoc.stdout);
+
+    const claudeUninst = await runCli(
+      ['uninstall', '--host', 'claude', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(claudeUninst.exitCode, 0);
+    const claudeProjMcp = readJson(path.join(projectDir, '.mcp.json'));
+    assert.equal(claudeProjMcp.mcpServers, undefined);
+    assert.equal(fs.existsSync(path.join(projectDir, '.claude', 'rules', 'turnless.md')), false);
+
+    const cursorUninst = await runCli(
+      ['uninstall', '--host', 'cursor', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(cursorUninst.exitCode, 0);
+    const cursorProjMcp = readJson(path.join(projectDir, '.cursor', 'mcp.json'));
+    assert.equal(cursorProjMcp.mcpServers, undefined);
+    assert.equal(fs.existsSync(path.join(projectDir, '.cursor', 'rules', 'turnless.mdc')), false);
+
+    // Verify hooks fail-open (exit 0 with valid output) on malformed stdin
+    for (const [hookFile, expectedPattern] of [
+      ['claude-session-start.mjs', /hookSpecificOutput/],
+      ['cursor-session-start.mjs', /additional_context/],
+      ['antigravity-session-start.mjs', /injectSteps/],
+      ['codex-session-start.mjs', /turnless workspace snapshot/],
+      ['gemini-session-start.mjs', /hookSpecificOutput/],
     ]) {
       const hookPath = path.join(tempDistDir, hookFile);
       const { exitCode, stdout } = await new Promise((resolve) => {
@@ -366,8 +412,326 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
         child.stdin.end();
       });
       assert.equal(exitCode, 0);
-      const parsed = JSON.parse(stdout.trim());
-      assert.ok(expectedKey in parsed);
+      assert.match(stdout.trim(), expectedPattern);
     }
+  });
+
+  it('antigravity (and alias agy): dry-run, install, doctor, idempotent re-install, uninstall in user & project scopes', async () => {
+    const homeDir = path.join(tempRoot, 'home-agy');
+    const projectDir = path.join(tempRoot, 'proj-agy');
+    fs.mkdirSync(projectDir, { recursive: true });
+
+    const dry = await runCli(['install', '--host', 'agy', '--dry-run', '--json'], { homeDir });
+    assert.equal(dry.exitCode, 0);
+    const pluginDir = path.join(homeDir, '.gemini', 'config', 'plugins', 'turnless');
+    assert.equal(fs.existsSync(pluginDir), false);
+
+    const inst1 = await runCli(['install', '--host', 'antigravity', '--json'], { homeDir });
+    assert.equal(inst1.exitCode, 0);
+    assert.equal(JSON.parse(inst1.stdout).host, 'antigravity');
+    assert.equal(readJson(path.join(pluginDir, 'plugin.json')).name, 'turnless');
+    assert.ok(Array.isArray(readJson(path.join(pluginDir, 'hooks.json'))['turnless-snapshot'].SessionStart));
+    assert.match(fs.readFileSync(path.join(pluginDir, 'rules', 'AGENTS.md'), 'utf8'), /batch_read/);
+
+    const doc = await runCli(['doctor', '--host', 'agy', '--json'], { homeDir });
+    assert.equal(doc.exitCode, 0, doc.stdout);
+    assert.equal(JSON.parse(doc.stdout).ok, true);
+
+    const inst2 = await runCli(['install', '--host', 'agy', '--json'], { homeDir });
+    assert.equal(inst2.exitCode, 0);
+
+    const uninst = await runCli(['uninstall', '--host', 'antigravity', '--json'], { homeDir });
+    assert.equal(uninst.exitCode, 0);
+    assert.equal(fs.existsSync(pluginDir), false);
+    assert.equal(fs.existsSync(path.join(homeDir, '.turnless', 'hosts', 'antigravity')), false);
+
+    const projInst = await runCli(
+      ['install', '--host', 'agy', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projInst.exitCode, 0);
+    assert.equal(fs.existsSync(path.join(projectDir, '.agents', 'plugins', 'turnless', 'plugin.json')), true);
+
+    const projDoc = await runCli(
+      ['doctor', '--host', 'antigravity', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projDoc.exitCode, 0, projDoc.stdout);
+
+    const projUninst = await runCli(
+      ['uninstall', '--host', 'agy', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projUninst.exitCode, 0);
+    assert.equal(fs.existsSync(path.join(projectDir, '.agents', 'plugins', 'turnless')), false);
+  });
+
+  it('codex: dry-run, install, doctor, idempotent re-install, and uninstall preserve user config', async () => {
+    const homeDir = path.join(tempRoot, 'home-codex');
+    const projectDir = path.join(tempRoot, 'proj-codex');
+    fs.mkdirSync(projectDir, { recursive: true });
+
+    const tomlPath = path.join(homeDir, '.codex', 'config.toml');
+    const hooksPath = path.join(homeDir, '.codex', 'hooks.json');
+    const rulesPath = path.join(homeDir, '.codex', 'AGENTS.md');
+    const initialToml = '# User Codex config\nmodel = "gpt-5.2"\n\n[mcp_servers.keep]\ncommand = "echo"\n';
+    const initialRules = '# User Codex rules\nKeep this.\n';
+    fs.mkdirSync(path.dirname(tomlPath), { recursive: true });
+    fs.writeFileSync(tomlPath, initialToml, 'utf8');
+    fs.writeFileSync(rulesPath, initialRules, 'utf8');
+    writeJson(hooksPath, { hooks: { SessionStart: [{ matcher: 'startup', hooks: [{ type: 'command', command: 'echo keep' }] }] } });
+
+    const dry = await runCli(['install', '--host', 'codex', '--dry-run', '--json'], { homeDir });
+    assert.equal(dry.exitCode, 0);
+    assert.equal(fs.readFileSync(tomlPath, 'utf8'), initialToml);
+
+    const inst1 = await runCli(['install', '--host', 'codex', '--json'], { homeDir });
+    assert.equal(inst1.exitCode, 0);
+    assert.match(fs.readFileSync(tomlPath, 'utf8'), /\[mcp_servers\.turnless\]/);
+    assert.match(fs.readFileSync(rulesPath, 'utf8'), /<!-- turnless:start -->/);
+
+    const doc = await runCli(['doctor', '--host', 'codex', '--json'], { homeDir });
+    assert.equal(doc.exitCode, 0, doc.stdout);
+    assert.equal(JSON.parse(doc.stdout).ok, true);
+
+    const inst2 = await runCli(['install', '--host', 'codex', '--json'], { homeDir });
+    assert.equal(inst2.exitCode, 0);
+    assert.equal((fs.readFileSync(tomlPath, 'utf8').match(/\[mcp_servers\.turnless\]/g) ?? []).length, 1);
+
+    const uninst = await runCli(['uninstall', '--host', 'codex', '--json'], { homeDir });
+    assert.equal(uninst.exitCode, 0);
+    assert.equal(fs.readFileSync(tomlPath, 'utf8'), initialToml);
+    assert.equal(fs.readFileSync(rulesPath, 'utf8'), initialRules);
+    assert.equal(readJson(hooksPath).hooks.SessionStart.length, 1);
+
+    // Project scope
+    const projInst = await runCli(
+      ['install', '--host', 'codex', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projInst.exitCode, 0);
+    const projDoc = await runCli(
+      ['doctor', '--host', 'codex', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projDoc.exitCode, 0, projDoc.stdout);
+    const projUninst = await runCli(
+      ['uninstall', '--host', 'codex', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projUninst.exitCode, 0);
+    assert.equal(fs.existsSync(path.join(projectDir, '.codex', 'config.toml')), false);
+    assert.equal(fs.existsSync(path.join(projectDir, '.codex', 'config.toml.bak-turnless')), false);
+    assert.equal(fs.existsSync(path.join(projectDir, 'AGENTS.md')), false);
+    assert.equal(fs.existsSync(path.join(projectDir, 'AGENTS.md.bak-turnless')), false);
+  });
+
+  it('gemini: dry-run, install, doctor, idempotent re-install, and uninstall preserve user config', async () => {
+    const homeDir = path.join(tempRoot, 'home-gemini');
+    const projectDir = path.join(tempRoot, 'proj-gemini');
+    fs.mkdirSync(projectDir, { recursive: true });
+
+    const settingsPath = path.join(homeDir, '.gemini', 'settings.json');
+    const rulesPath = path.join(homeDir, '.gemini', 'GEMINI.md');
+    writeJson(settingsPath, { mcpServers: { existing: { command: 'echo' } }, hooks: { BeforeTool: [] } });
+    fs.writeFileSync(rulesPath, '# Existing Gemini rules\n', 'utf8');
+
+    const dry = await runCli(['install', '--host', 'gemini', '--dry-run', '--json'], { homeDir });
+    assert.equal(dry.exitCode, 0);
+    assert.equal(readJson(settingsPath).mcpServers.turnless, undefined);
+
+    const inst1 = await runCli(['install', '--host', 'gemini', '--json'], { homeDir });
+    assert.equal(inst1.exitCode, 0);
+
+    const doc = await runCli(['doctor', '--host', 'gemini', '--json'], { homeDir });
+    assert.equal(doc.exitCode, 0, doc.stdout);
+    assert.equal(JSON.parse(doc.stdout).ok, true);
+
+    const inst2 = await runCli(['install', '--host', 'gemini', '--json'], { homeDir });
+    assert.equal(inst2.exitCode, 0);
+    assert.equal(readJson(settingsPath).hooks.SessionStart.length, 1);
+
+    const uninst = await runCli(['uninstall', '--host', 'gemini', '--json'], { homeDir });
+    assert.equal(uninst.exitCode, 0);
+    assert.equal(readJson(settingsPath).mcpServers.turnless, undefined);
+    assert.ok(readJson(settingsPath).mcpServers.existing);
+    assert.equal(readJson(settingsPath).hooks.SessionStart, undefined);
+    assert.equal(fs.readFileSync(rulesPath, 'utf8'), '# Existing Gemini rules\n');
+
+    // Project scope
+    const projInst = await runCli(
+      ['install', '--host', 'gemini', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projInst.exitCode, 0);
+    const projDoc = await runCli(
+      ['doctor', '--host', 'gemini', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projDoc.exitCode, 0, projDoc.stdout);
+    const projUninst = await runCli(
+      ['uninstall', '--host', 'gemini', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projUninst.exitCode, 0);
+    assert.equal(fs.existsSync(path.join(projectDir, 'GEMINI.md')), false);
+    assert.equal(fs.existsSync(path.join(projectDir, 'GEMINI.md.bak-turnless')), false);
+  });
+
+  it('opencode: dry-run, install, doctor, idempotent re-install, and uninstall preserve user config', async () => {
+    const homeDir = path.join(tempRoot, 'home-opencode');
+    const projectDir = path.join(tempRoot, 'proj-opencode');
+    fs.mkdirSync(projectDir, { recursive: true });
+
+    const cfgPath = path.join(homeDir, '.config', 'opencode', 'opencode.json');
+    const rulesPath = path.join(homeDir, '.config', 'opencode', 'AGENTS.md');
+    writeJson(cfgPath, {
+      $schema: 'https://opencode.ai/config.json',
+      mcp: { servers: { other: { type: 'local', command: ['echo'] } } },
+    });
+    fs.writeFileSync(rulesPath, '# Existing OpenCode rules\n', 'utf8');
+
+    const dry = await runCli(['install', '--host', 'opencode', '--dry-run', '--json'], { homeDir });
+    assert.equal(dry.exitCode, 0);
+    assert.equal(readJson(cfgPath).mcp.servers.turnless, undefined);
+
+    const inst1 = await runCli(['install', '--host', 'opencode', '--json'], { homeDir });
+    assert.equal(inst1.exitCode, 0);
+    assert.equal(readJson(cfgPath).mcp.servers.turnless.type, 'local');
+    assert.ok(Array.isArray(readJson(cfgPath).mcp.servers.turnless.command));
+
+    const doc = await runCli(['doctor', '--host', 'opencode', '--json'], { homeDir });
+    assert.equal(doc.exitCode, 0, doc.stdout);
+    assert.equal(JSON.parse(doc.stdout).ok, true);
+
+    const inst2 = await runCli(['install', '--host', 'opencode', '--json'], { homeDir });
+    assert.equal(inst2.exitCode, 0);
+
+    const uninst = await runCli(['uninstall', '--host', 'opencode', '--json'], { homeDir });
+    assert.equal(uninst.exitCode, 0);
+    assert.equal(readJson(cfgPath).mcp.servers.turnless, undefined);
+    assert.ok(readJson(cfgPath).mcp.servers.other);
+    assert.equal(fs.readFileSync(rulesPath, 'utf8'), '# Existing OpenCode rules\n');
+
+    // Project scope
+    const projInst = await runCli(
+      ['install', '--host', 'opencode', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projInst.exitCode, 0);
+    const projDoc = await runCli(
+      ['doctor', '--host', 'opencode', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projDoc.exitCode, 0, projDoc.stdout);
+    const projUninst = await runCli(
+      ['uninstall', '--host', 'opencode', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projUninst.exitCode, 0);
+    assert.equal(fs.existsSync(path.join(projectDir, '.opencode', 'plugins', 'turnless-snapshot.js')), false);
+  });
+
+  it('deepseek (and alias dsh): dry-run, install, doctor, idempotent re-install, and uninstall preserve user config', async () => {
+    const homeDir = path.join(tempRoot, 'home-dsh');
+    const projectDir = path.join(tempRoot, 'proj-dsh');
+    fs.mkdirSync(projectDir, { recursive: true });
+
+    const patchPath = path.join(homeDir, '.dsh', 'cordis.patch.yml');
+    const rulesPath = path.join(homeDir, '.dsh', 'AGENTS.md');
+    const initialPatch = '# User dsh patch\n[]\n';
+    fs.mkdirSync(path.dirname(patchPath), { recursive: true });
+    fs.writeFileSync(patchPath, initialPatch, 'utf8');
+    fs.writeFileSync(rulesPath, '# Existing DSH rules\n', 'utf8');
+
+    const dry = await runCli(['install', '--host', 'dsh', '--dry-run', '--json'], { homeDir });
+    assert.equal(dry.exitCode, 0);
+    assert.equal(fs.readFileSync(patchPath, 'utf8'), initialPatch);
+
+    const inst1 = await runCli(['install', '--host', 'deepseek', '--json'], { homeDir });
+    assert.equal(inst1.exitCode, 0);
+    assert.equal(JSON.parse(inst1.stdout).host, 'deepseek');
+    assert.match(fs.readFileSync(patchPath, 'utf8'), /@deepseek-ai\/dsh-mcp-client/);
+
+    const doc = await runCli(['doctor', '--host', 'dsh', '--json'], { homeDir });
+    assert.equal(doc.exitCode, 0, doc.stdout);
+    const docData = JSON.parse(doc.stdout);
+    assert.equal(docData.ok, true);
+    assert.ok(docData.checks.some((c) => c.name === 'mcp-stdio' && c.detail.includes('initialize.instructions')));
+
+    const inst2 = await runCli(['install', '--host', 'dsh', '--json'], { homeDir });
+    assert.equal(inst2.exitCode, 0);
+    assert.equal((fs.readFileSync(patchPath, 'utf8').match(/id: mcp-turnless/g) ?? []).length, 1);
+
+    const uninst = await runCli(['uninstall', '--host', 'deepseek', '--json'], { homeDir });
+    assert.equal(uninst.exitCode, 0);
+    assert.equal(fs.readFileSync(patchPath, 'utf8'), initialPatch);
+    assert.equal(fs.readFileSync(rulesPath, 'utf8'), '# Existing DSH rules\n');
+
+    // Project scope
+    const projInst = await runCli(
+      ['install', '--host', 'dsh', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projInst.exitCode, 0);
+    assert.equal(fs.existsSync(path.join(projectDir, '.dsh', 'cordis.patch.yml')), true);
+    const projDoc = await runCli(
+      ['doctor', '--host', 'deepseek', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projDoc.exitCode, 0, projDoc.stdout);
+    const projUninst = await runCli(
+      ['uninstall', '--host', 'dsh', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(projUninst.exitCode, 0);
+    assert.equal(fs.existsSync(path.join(projectDir, '.dsh', 'cordis.patch.yml')), false);
+    assert.equal(fs.existsSync(path.join(projectDir, '.dsh', 'cordis.patch.yml.bak-turnless')), false);
+    assert.equal(fs.existsSync(path.join(projectDir, 'AGENTS.md')), false);
+    assert.equal(fs.existsSync(path.join(projectDir, 'AGENTS.md.bak-turnless')), false);
+  });
+
+  it('respects CODEX_HOME / DSH_HOME env overrides and removes empty mcpServers cleanly', async () => {
+    const homeDir = path.join(tempRoot, 'home-env-overrides');
+    const customCodexHome = path.join(tempRoot, 'custom-codex-home');
+    const customDshHome = path.join(tempRoot, 'custom-dsh-home');
+
+    const codexInst = await runCli(['install', '--host', 'codex', '--json'], {
+      homeDir,
+      extraEnv: { CODEX_HOME: customCodexHome },
+    });
+    assert.equal(codexInst.exitCode, 0);
+    assert.equal(fs.existsSync(path.join(customCodexHome, 'config.toml')), true);
+    assert.equal(fs.existsSync(path.join(homeDir, '.codex', 'config.toml')), false);
+
+    const dshInst = await runCli(['install', '--host', 'dsh', '--json'], {
+      homeDir,
+      extraEnv: { DSH_HOME: customDshHome },
+    });
+    assert.equal(dshInst.exitCode, 0);
+    assert.equal(fs.existsSync(path.join(customDshHome, 'cordis.patch.yml')), true);
+    assert.equal(fs.existsSync(path.join(homeDir, '.dsh', 'cordis.patch.yml')), false);
+
+    const claudeInst = await runCli(['install', '--host', 'claude', '--json'], { homeDir });
+    assert.equal(claudeInst.exitCode, 0);
+    const claudeUninst = await runCli(['uninstall', '--host', 'claude', '--json'], { homeDir });
+    assert.equal(claudeUninst.exitCode, 0);
+    assert.equal(readJson(path.join(homeDir, '.claude.json')).mcpServers, undefined);
+
+    // Unrelated user hook whose path contains "turnless" must not be stripped on uninstall
+    const hookSettingsPath = path.join(homeDir, '.claude', 'settings.json');
+    const customHookCmd = 'node /tmp/turnless-custom/my-project-hook.mjs';
+    writeJson(hookSettingsPath, {
+      hooks: {
+        SessionStart: [{ matcher: '*', hooks: [{ type: 'command', command: customHookCmd }] }],
+      },
+    });
+    const hookInst = await runCli(['install', '--host', 'claude', '--json'], { homeDir });
+    assert.equal(hookInst.exitCode, 0);
+    const hookUninst = await runCli(['uninstall', '--host', 'claude', '--json'], { homeDir });
+    assert.equal(hookUninst.exitCode, 0);
+    const preservedHooks = readJson(hookSettingsPath).hooks.SessionStart;
+    assert.equal(preservedHooks.length, 1);
+    assert.equal(preservedHooks[0].hooks[0].command, customHookCmd);
   });
 });
