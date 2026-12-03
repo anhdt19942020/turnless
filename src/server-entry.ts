@@ -29,5 +29,6 @@ function isMainEntry(): boolean {
 if (isMainEntry() || process.argv.includes('--stdio')) {
   createTurnlessServer(parseEntryCwd(process.argv), {
     snapshotInstructions: process.argv.includes('--snapshot-instructions'),
+    multiWorkspace: process.argv.includes('--multi-workspace'),
   }).startStdio();
 }

@@ -4,7 +4,7 @@ import { capOutput } from '../core/budget.js';
 import { detectLineEnding, isBinaryBuffer, normalizeLineEndings, writeFileAtomic } from '../core/fs-utils.js';
 import { execCommand } from '../core/process.js';
 import { checkCommandSafety, resolveRootCwd, resolveSafePath } from '../core/safety.js';
-import type { McpToolDefinition, ToolCallResult } from '../mcp/server.js';
+import type { McpToolDefinition, ToolCallResult, ToolHandlerContext } from '../mcp/server.js';
 
 interface HunkInput {
   target: string;
@@ -440,6 +440,7 @@ export const applyEditsTool: McpToolDefinition = {
   name: 'batch_edit',
   description:
     'Atomically validate and apply multi-file edits (create or hunks) in memory before touching disk, with rollback on failure and optional safe inline verify.',
+  annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   inputSchema: {
     type: 'object',
     properties: {
@@ -482,13 +483,11 @@ export const applyEditsTool: McpToolDefinition = {
       maxChars: { type: 'number', description: 'Maximum response character budget.' },
     },
   },
-  async handler(args: Record<string, unknown>, defaultCwd: string): Promise<ToolCallResult> {
-    const rootRes = resolveRootCwd(args.cwd, defaultCwd);
-    if (!rootRes.ok) {
-      return errorResult(rootRes.error);
-    }
-    const safeCwd = rootRes.cwd;
-
+  async handler(
+    args: Record<string, unknown>,
+    defaultCwd: string,
+    context?: ToolHandlerContext,
+  ): Promise<ToolCallResult> {
     if (args.edits !== undefined && !Array.isArray(args.edits)) {
       return errorResult('edits must be an array');
     }
@@ -503,6 +502,25 @@ export const applyEditsTool: McpToolDefinition = {
     if (!rawEdits || rawEdits.length === 0 || rawEdits.length > MAX_EDITS) {
       return errorResult(`Provide edits (1..${MAX_EDITS} entries) or top-level path with create/hunks`);
     }
+
+    const candidatePaths = rawEdits
+      .map((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined;
+        const rec = entry as Record<string, unknown>;
+        return typeof rec.path === 'string'
+          ? rec.path
+          : (typeof rec.file_path === 'string' ? rec.file_path : undefined);
+      })
+      .filter((p): p is string => typeof p === 'string');
+
+    const rootRes = resolveRootCwd(args.cwd, defaultCwd, {
+      multiWorkspace: context?.multiWorkspace,
+      candidatePaths,
+    });
+    if (!rootRes.ok) {
+      return errorResult(rootRes.error);
+    }
+    const safeCwd = rootRes.cwd;
 
     if (args.dryRun !== undefined && typeof args.dryRun !== 'boolean') {
       return errorResult('dryRun must be a boolean');

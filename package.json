@@ -1,6 +1,6 @@
 {
   "name": "turnless",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Fewer turns, fewer tokens for Claude Code, Cursor, OMP, Antigravity, Codex, DeepSeek Harness, Gemini CLI & OpenCode",
   "type": "module",
   "license": "MIT",
@@ -8,7 +8,7 @@
     "node": ">=20.0.0"
   },
   "bin": {
-    "turnless": "./dist/cli.mjs"
+    "turnless": "dist/cli.mjs"
   },
   "files": [
     "dist",

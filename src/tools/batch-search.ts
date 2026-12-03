@@ -3,8 +3,8 @@ import path from 'node:path';
 import { capOutput, clampMaxChars } from '../core/budget.js';
 import { isBinaryBuffer, walkFiles, type WalkFileEntry } from '../core/fs-utils.js';
 import { execArgs } from '../core/process.js';
-import { resolveSafePath, validateReadOnlyGitArgs } from '../core/safety.js';
-import type { McpToolDefinition, ToolCallResult } from '../mcp/server.js';
+import { resolveRootCwd, resolveSafePath, validateReadOnlyGitArgs } from '../core/safety.js';
+import type { McpToolDefinition, ToolCallResult, ToolHandlerContext } from '../mcp/server.js';
 
 type QueryType = 'text' | 'regex' | 'glob' | 'fuzzy' | 'git';
 type OutputMode = 'content' | 'files_with_matches' | 'count';
@@ -646,6 +646,7 @@ export const batchSearchTool: McpToolDefinition = {
   name: 'batch_search',
   description:
     'Run 1 to 20 parallel text, regex, glob, fuzzy path, or read-only git queries inside the workspace in a single call.',
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   inputSchema: {
     type: 'object',
     properties: {
@@ -685,21 +686,11 @@ export const batchSearchTool: McpToolDefinition = {
     },
   },
 
-  async handler(args: Record<string, unknown>, defaultCwd: string): Promise<ToolCallResult> {
-    const requestedCwd = args.cwd === undefined ? '.' : args.cwd;
-    if (typeof requestedCwd !== 'string' || requestedCwd.trim().length === 0) {
-      return { content: [{ type: 'text', text: 'Invalid cwd: must be a non-empty string' }], isError: true };
-    }
-
-    const safeCwd = resolveSafePath(defaultCwd, requestedCwd);
-    if (!safeCwd.ok) {
-      return { content: [{ type: 'text', text: safeCwd.error }], isError: true };
-    }
-    const targetCwd = safeCwd.resolved;
-    if (!fs.existsSync(targetCwd) || !fs.statSync(targetCwd).isDirectory()) {
-      return { content: [{ type: 'text', text: `Workspace cwd is not a directory: ${requestedCwd}` }], isError: true };
-    }
-
+  async handler(
+    args: Record<string, unknown>,
+    defaultCwd: string,
+    context?: ToolHandlerContext,
+  ): Promise<ToolCallResult> {
     if (args.queries !== undefined && !Array.isArray(args.queries)) {
       return { content: [{ type: 'text', text: 'queries must be an array' }], isError: true };
     }
@@ -719,6 +710,19 @@ export const batchSearchTool: McpToolDefinition = {
         isError: true,
       };
     }
+
+    const candidatePaths = rawQueries
+      .map((q) => (q && typeof q === 'object' && !Array.isArray(q) ? (q as Record<string, unknown>).path : undefined))
+      .filter((p): p is string => typeof p === 'string');
+
+    const rootRes = resolveRootCwd(args.cwd, defaultCwd, {
+      multiWorkspace: context?.multiWorkspace,
+      candidatePaths,
+    });
+    if (!rootRes.ok) {
+      return { content: [{ type: 'text', text: rootRes.error }], isError: true };
+    }
+    const targetCwd = rootRes.cwd;
 
     let hasFatalOrSafetyError = false;
     const sections = await Promise.all(

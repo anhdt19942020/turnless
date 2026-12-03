@@ -128,7 +128,7 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
   it('supports CLI --version, --help, snapshot, and fails cleanly on invalid arguments', async () => {
     const ver = await runCli(['--version']);
     assert.equal(ver.exitCode, 0);
-    assert.equal(ver.stdout.trim(), '0.2.0');
+    assert.equal(ver.stdout.trim(), '0.2.1');
 
     const help = await runCli(['--help']);
     assert.equal(help.exitCode, 0);
@@ -430,8 +430,14 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
     assert.equal(inst1.exitCode, 0);
     assert.equal(JSON.parse(inst1.stdout).host, 'antigravity');
     assert.equal(readJson(path.join(pluginDir, 'plugin.json')).name, 'turnless');
+    const userMcp = readJson(path.join(pluginDir, 'mcp_config.json'));
+    assert.ok(userMcp.mcpServers.turnless.args.includes('--multi-workspace'));
+    for (const toolName of ['batch_search', 'batch_outline', 'batch_read', 'batch_edit', 'batch_check']) {
+      assert.equal(userMcp.mcpServers.turnless.tools[toolName].eager, true);
+    }
     assert.ok(Array.isArray(readJson(path.join(pluginDir, 'hooks.json'))['turnless-snapshot'].SessionStart));
     assert.match(fs.readFileSync(path.join(pluginDir, 'rules', 'AGENTS.md'), 'utf8'), /batch_read/);
+    assert.match(fs.readFileSync(path.join(pluginDir, 'rules', 'AGENTS.md'), 'utf8'), /--multi-workspace|multi-workspace/i);
 
     const doc = await runCli(['doctor', '--host', 'agy', '--json'], { homeDir });
     assert.equal(doc.exitCode, 0, doc.stdout);
@@ -450,13 +456,36 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
       { homeDir, cwd: projectDir },
     );
     assert.equal(projInst.exitCode, 0);
-    assert.equal(fs.existsSync(path.join(projectDir, '.agents', 'plugins', 'turnless', 'plugin.json')), true);
+    const projPluginDir = path.join(projectDir, '.agents', 'plugins', 'turnless');
+    assert.equal(fs.existsSync(path.join(projPluginDir, 'plugin.json')), true);
+    const projMcp = readJson(path.join(projPluginDir, 'mcp_config.json'));
+    assert.equal(projMcp.mcpServers.turnless.args.includes('--cwd'), true);
+    assert.equal(projMcp.mcpServers.turnless.args.includes(projectDir), true);
+    assert.equal(projMcp.mcpServers.turnless.args.includes('--multi-workspace'), false);
+    assert.equal(projMcp.mcpServers.turnless.tools.batch_search.eager, true);
 
     const projDoc = await runCli(
       ['doctor', '--host', 'antigravity', '--scope', 'project', '--cwd', projectDir, '--json'],
       { homeDir, cwd: projectDir },
     );
     assert.equal(projDoc.exitCode, 0, projDoc.stdout);
+
+    // Doctor must fail when --cwd points to a mismatched directory
+    const origProjMcp = readJson(path.join(projPluginDir, 'mcp_config.json'));
+    writeJson(path.join(projPluginDir, 'mcp_config.json'), {
+      mcpServers: {
+        turnless: {
+          ...origProjMcp.mcpServers.turnless,
+          args: [origProjMcp.mcpServers.turnless.args[0], '--cwd', path.join(projectDir, 'wrong-dir')],
+        },
+      },
+    });
+    const wrongCwdDoc = await runCli(
+      ['doctor', '--host', 'antigravity', '--scope', 'project', '--cwd', projectDir, '--json'],
+      { homeDir, cwd: projectDir },
+    );
+    assert.equal(wrongCwdDoc.exitCode, 1);
+    assert.equal(JSON.parse(wrongCwdDoc.stdout).ok, false);
 
     const projUninst = await runCli(
       ['uninstall', '--host', 'agy', '--scope', 'project', '--cwd', projectDir, '--json'],

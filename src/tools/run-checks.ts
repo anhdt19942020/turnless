@@ -1,7 +1,7 @@
 import { capOutput } from '../core/budget.js';
 import { execCommand, type ExecResult } from '../core/process.js';
 import { checkCommandSafety, resolveRootCwd, resolveSafePath } from '../core/safety.js';
-import type { McpToolDefinition, ToolCallResult } from '../mcp/server.js';
+import type { McpToolDefinition, ToolCallResult, ToolHandlerContext } from '../mcp/server.js';
 
 interface CommandEntryInput {
   name?: string;
@@ -82,6 +82,7 @@ export const runChecksTool: McpToolDefinition = {
   name: 'batch_check',
   description:
     'Run 1..12 non-interactive shell commands concurrently with fail-closed safety checks, timeout cleanup, and compact or full output.',
+  annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   inputSchema: {
     type: 'object',
     properties: {
@@ -114,13 +115,11 @@ export const runChecksTool: McpToolDefinition = {
       maxChars: { type: 'number' },
     },
   },
-  async handler(args: Record<string, unknown>, defaultCwd: string): Promise<ToolCallResult> {
-    const rootRes = resolveRootCwd(args.cwd, defaultCwd);
-    if (!rootRes.ok) {
-      return errorResult(rootRes.error);
-    }
-    const rootCwd = rootRes.cwd;
-
+  async handler(
+    args: Record<string, unknown>,
+    defaultCwd: string,
+    context?: ToolHandlerContext,
+  ): Promise<ToolCallResult> {
     if (args.commands !== undefined && !Array.isArray(args.commands)) {
       return errorResult('commands must be an array');
     }
@@ -135,6 +134,21 @@ export const runChecksTool: McpToolDefinition = {
     if (!rawCommands || rawCommands.length === 0 || rawCommands.length > MAX_COMMANDS) {
       return errorResult(`Provide commands (1..${MAX_COMMANDS} entries) or command`);
     }
+
+    const candidateCwds = rawCommands
+      .map((entry) => (entry && typeof entry === 'object' && !Array.isArray(entry)
+        ? (entry as Record<string, unknown>).cwd
+        : undefined))
+      .filter((c): c is string => typeof c === 'string');
+
+    const rootRes = resolveRootCwd(args.cwd, defaultCwd, {
+      multiWorkspace: context?.multiWorkspace,
+      candidatePaths: candidateCwds,
+    });
+    if (!rootRes.ok) {
+      return errorResult(rootRes.error);
+    }
+    const rootCwd = rootRes.cwd;
 
     if (args.concurrency !== undefined && (typeof args.concurrency !== 'number' || !Number.isFinite(args.concurrency))) {
       return errorResult('concurrency must be a finite number');

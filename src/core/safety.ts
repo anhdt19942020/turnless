@@ -28,6 +28,14 @@ export interface GitArgsValidation {
 
 const IS_WINDOWS = process.platform === 'win32';
 
+function isUncPath(rawPath: string): boolean {
+  return IS_WINDOWS && /^[/\\]{2}/.test(rawPath);
+}
+
+function isQualifiedAbsolutePath(rawPath: string): boolean {
+  return IS_WINDOWS ? /^[A-Za-z]:[\\/]/.test(rawPath) : path.isAbsolute(rawPath);
+}
+
 function normalizeForCompare(p: string): string {
   const normalized = path.resolve(p);
   return IS_WINDOWS ? normalized.toLowerCase() : normalized;
@@ -76,7 +84,7 @@ export function resolveSafePath(cwd: string, targetPath: string): SafePathResult
     return { ok: false, error: `Workspace cwd does not exist: ${cwd}` };
   }
 
-  if (IS_WINDOWS && targetPath.startsWith('\\\\') && !cwdReal.startsWith('\\\\')) {
+  if (isUncPath(targetPath) && !isUncPath(cwdReal)) {
     return { ok: false, error: `UNC path is outside workspace: ${targetPath}` };
   }
 
@@ -451,13 +459,177 @@ export function validateReadOnlyGitArgs(rawArgs: string): GitArgsValidation {
   return { ok: true, args };
 }
 
+export interface ResolveRootCwdOptions {
+  multiWorkspace?: boolean;
+  candidatePaths?: readonly string[];
+}
+
+function validateMultiWorkspaceDir(rawDir: string): { ok: true; cwd: string } | { ok: false; error: string } {
+  const trimmed = rawDir.trim();
+  if (trimmed.length === 0 || trimmed.includes('\0')) {
+    return { ok: false, error: 'cwd must be a non-empty string' };
+  }
+  if (isUncPath(trimmed)) {
+    return { ok: false, error: `Refusing UNC path as workspace: ${rawDir}` };
+  }
+  if (!isQualifiedAbsolutePath(trimmed)) {
+    return { ok: false, error: `Multi-workspace cwd must be an absolute path: ${rawDir}` };
+  }
+
+  let realDir: string;
+  try {
+    realDir = fs.realpathSync(path.resolve(trimmed));
+  } catch {
+    return { ok: false, error: `cwd is not an existing directory: ${rawDir}` };
+  }
+
+  if (!fs.statSync(realDir).isDirectory()) {
+    return { ok: false, error: `cwd is not an existing directory: ${rawDir}` };
+  }
+  if (isUncPath(realDir)) {
+    return { ok: false, error: `Refusing UNC path as workspace: ${rawDir}` };
+  }
+
+  const rawSystemRoots = IS_WINDOWS
+    ? [path.resolve(process.env.SystemRoot?.trim() || 'C:\\Windows')]
+    : ['/etc', '/proc', '/sys', '/dev', '/System', '/usr', '/bin', '/sbin'];
+  const blockedSystemRoots = rawSystemRoots.map((dir) => {
+    try {
+      return fs.realpathSync(dir);
+    } catch {
+      return dir;
+    }
+  });
+  if (path.dirname(realDir) === realDir || blockedSystemRoots.some((sysDir) => isInsideBoundary(sysDir, realDir))) {
+    return { ok: false, error: `Refusing unsafe root directory as workspace: ${rawDir}` };
+  }
+  return { ok: true, cwd: realDir };
+}
+
+function commonAncestorDir(dirs: readonly string[]): string {
+  const splitParts = dirs.map((d) => path.resolve(d).split(path.sep));
+  const minLen = Math.min(...splitParts.map((p) => p.length));
+  const shared: string[] = [];
+
+  for (let i = 0; i < minLen; i++) {
+    const seg = splitParts[0]![i]!;
+    const matches = splitParts.every((parts) => {
+      const candidate = parts[i]!;
+      return IS_WINDOWS ? candidate.toLowerCase() === seg.toLowerCase() : candidate === seg;
+    });
+    if (!matches) break;
+    shared.push(seg);
+  }
+
+  if (shared.length === 0) return '';
+  if (IS_WINDOWS && shared.length === 1 && /^[A-Za-z]:$/.test(shared[0]!)) {
+    return `${shared[0]!}${path.sep}`;
+  }
+  if (!IS_WINDOWS && shared.length === 1 && shared[0] === '') {
+    return path.sep;
+  }
+  return shared.join(path.sep);
+}
+
+function hasSymlinkSegmentBetween(ancestor: string, descendant: string): boolean {
+  const rel = path.relative(ancestor, descendant);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  let current = ancestor;
+  for (const part of rel.split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function inferMultiWorkspaceRoot(candidatePaths: readonly string[]): string | null {
+  if (candidatePaths.length === 0) return null;
+
+  const candidateDirs: string[] = [];
+  for (const raw of candidatePaths) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.includes('\0') || isUncPath(trimmed) || !isQualifiedAbsolutePath(trimmed)) {
+      return null;
+    }
+
+    // Start from the lexical path (stopping above any missing tail or leaf symlink)
+    // and later ignore inner .git roots reached through a symlink inside an enclosing repo.
+    const lexical = path.resolve(trimmed);
+    let dir = fs.existsSync(lexical) && fs.lstatSync(lexical).isDirectory()
+      ? lexical
+      : path.dirname(lexical);
+    while (!fs.existsSync(dir) || fs.lstatSync(dir).isSymbolicLink()) {
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    if (!fs.existsSync(dir) || !fs.lstatSync(dir).isDirectory()) {
+      return null;
+    }
+    candidateDirs.push(dir);
+  }
+
+  const common = commonAncestorDir(candidateDirs);
+  if (!common || path.dirname(common) === common) {
+    return null;
+  }
+
+  const gitRoots: string[] = [];
+  let cursor = common;
+  while (path.dirname(cursor) !== cursor) {
+    if (fs.existsSync(path.join(cursor, '.git'))) {
+      gitRoots.push(cursor);
+    }
+    cursor = path.dirname(cursor);
+  }
+  if (gitRoots.length === 0) {
+    return null;
+  }
+
+  for (let i = 0; i < gitRoots.length; i++) {
+    const innerRoot = gitRoots[i]!;
+    const crossesSymlinkFromOuterRepo = gitRoots
+      .slice(i + 1)
+      .some((outerRoot) => hasSymlinkSegmentBetween(outerRoot, innerRoot));
+    if (!crossesSymlinkFromOuterRepo) {
+      return innerRoot;
+    }
+  }
+  return gitRoots[gitRoots.length - 1]!;
+}
+
 /**
- * Validate and resolve an optional `cwd` parameter within the workspace boundary.
+ * Validate and resolve an optional `cwd` parameter within workspace or multi-workspace rules.
  */
 export function resolveRootCwd(
   rawCwd: unknown,
   defaultCwd: string,
+  opts?: ResolveRootCwdOptions,
 ): { ok: true; cwd: string } | { ok: false; error: string } {
+  if (opts?.multiWorkspace) {
+    if (rawCwd !== undefined) {
+      if (typeof rawCwd !== 'string' || rawCwd.trim().length === 0) {
+        return { ok: false, error: 'cwd must be a non-empty string' };
+      }
+      return validateMultiWorkspaceDir(rawCwd);
+    }
+    const inferred = inferMultiWorkspaceRoot(opts.candidatePaths ?? []);
+    if (inferred) {
+      return validateMultiWorkspaceDir(inferred);
+    }
+    return {
+      ok: false,
+      error: 'Missing required cwd: pass the active workspace root directory as an absolute path in "cwd" (e.g. "D:/projects/my-app")',
+    };
+  }
+
   if (rawCwd === undefined) {
     const check = resolveSafePath(defaultCwd, '.');
     if (!check.ok) return { ok: false, error: check.error };

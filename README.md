@@ -4,7 +4,7 @@
 
 [Tiếng Việt (README.vi.md)](README.vi.md) · [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
-`turnless` is a **zero-runtime-dependency** TypeScript MCP toolkit that bundles five size-capped, workspace-contained batch tools (`batch_search`, `batch_outline`, `batch_read`, `batch_edit`, `batch_check` — **7,198 bytes** combined `tools/list` schema), session-start workspace snapshots, and host-specific tool-routing rules for **Claude Code**, **Cursor**, **OMP (Oh My Pi)**, **Antigravity (`agy`)**, **Codex CLI**, **DeepSeek Harness (`dsh`)**, **Gemini CLI**, and **OpenCode**.
+`turnless` is a **zero-runtime-dependency** TypeScript MCP toolkit that bundles five size-capped, workspace-contained batch tools (`batch_search`, `batch_outline`, `batch_read`, `batch_edit`, `batch_check` — **7,610 bytes** combined `tools/list` schema), session-start workspace snapshots, and host-specific tool-routing rules for **Claude Code**, **Cursor**, **OMP (Oh My Pi)**, **Antigravity (`agy`)**, **Codex CLI**, **DeepSeek Harness (`dsh`)**, **Gemini CLI**, and **OpenCode**.
 
 ---
 
@@ -47,7 +47,7 @@ npx turnless uninstall --host codex
 - `--scope <user|project>` — install into user home or current project directory
 - `--dry-run` — preview planned changes without writing files
 - `--json` — machine-readable `install` / `doctor` output
-- `turnless serve [--cwd <dir>] [--snapshot-instructions]` — start the MCP JSON-RPC 2.0 stdio server directly (optionally exposing workspace snapshot on `initialize.instructions`)
+- `turnless serve [--cwd <dir>] [--snapshot-instructions] [--multi-workspace]` — start the MCP JSON-RPC 2.0 stdio server directly (optionally exposing workspace snapshot on `initialize.instructions` or enabling multi-workspace `cwd` containment)
 - `turnless snapshot [--cwd <dir>]` — print the read-only workspace snapshot
 
 ### Claude Code Plugin Mode

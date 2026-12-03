@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { capOutput, clampMaxChars } from '../core/budget.js';
 import { isBinaryBuffer } from '../core/fs-utils.js';
-import { resolveSafePath } from '../core/safety.js';
-import type { McpToolDefinition, ToolCallResult } from '../mcp/server.js';
+import { resolveRootCwd, resolveSafePath } from '../core/safety.js';
+import type { McpToolDefinition, ToolCallResult, ToolHandlerContext } from '../mcp/server.js';
 
 export interface OutlineEntry {
   kind: string;
@@ -1055,6 +1055,7 @@ export const outlineTool: McpToolDefinition = {
   name: 'batch_outline',
   description:
     'Extract structural symbol/section outlines with 1-based [start-end] line ranges for 1 to 40 files.',
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   inputSchema: {
     type: 'object',
     properties: {
@@ -1071,18 +1072,11 @@ export const outlineTool: McpToolDefinition = {
     },
   },
 
-  async handler(args: Record<string, unknown>, defaultCwd: string): Promise<ToolCallResult> {
-    const requestedCwd = args.cwd === undefined ? '.' : args.cwd;
-    if (typeof requestedCwd !== 'string' || requestedCwd.trim().length === 0) {
-      return { content: [{ type: 'text', text: 'Invalid cwd: must be a non-empty string' }], isError: true };
-    }
-
-    const safeCwd = resolveSafePath(defaultCwd, requestedCwd);
-    if (!safeCwd.ok) {
-      return { content: [{ type: 'text', text: safeCwd.error }], isError: true };
-    }
-    const targetCwd = safeCwd.resolved;
-
+  async handler(
+    args: Record<string, unknown>,
+    defaultCwd: string,
+    context?: ToolHandlerContext,
+  ): Promise<ToolCallResult> {
     if (args.paths !== undefined && !Array.isArray(args.paths) && typeof args.paths !== 'string') {
       return { content: [{ type: 'text', text: 'paths must be an array of strings or a string' }], isError: true };
     }
@@ -1104,6 +1098,16 @@ export const outlineTool: McpToolDefinition = {
         isError: true,
       };
     }
+
+    const candidatePaths = rawPaths.filter((p): p is string => typeof p === 'string');
+    const rootRes = resolveRootCwd(args.cwd, defaultCwd, {
+      multiWorkspace: context?.multiWorkspace,
+      candidatePaths,
+    });
+    if (!rootRes.ok) {
+      return { content: [{ type: 'text', text: rootRes.error }], isError: true };
+    }
+    const targetCwd = rootRes.cwd;
 
     let hasSafetyError = false;
     const sections: string[] = [];

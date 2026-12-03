@@ -10,11 +10,20 @@ export interface ToolCallResult {
   isError?: boolean;
 }
 
+export interface ToolHandlerContext {
+  multiWorkspace?: boolean;
+}
+
 export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  handler: (args: Record<string, unknown>, defaultCwd: string) => Promise<ToolCallResult>;
+  annotations?: Record<string, unknown>;
+  handler: (
+    args: Record<string, unknown>,
+    defaultCwd: string,
+    context?: ToolHandlerContext,
+  ) => Promise<ToolCallResult>;
 }
 
 interface JsonRpcRequest {
@@ -26,11 +35,12 @@ interface JsonRpcRequest {
 
 export interface TurnlessMcpServerOptions {
   instructionsProvider?: () => string | undefined;
+  multiWorkspace?: boolean;
 }
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
-const SERVER_VERSION = '0.2.0';
+const SERVER_VERSION = '0.2.1';
 
 function writeResponse(payload: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
@@ -51,10 +61,12 @@ export class TurnlessMcpServer {
   private readonly tools = new Map<string, McpToolDefinition>();
   private readonly defaultCwd: string;
   private readonly instructionsProvider?: () => string | undefined;
+  private readonly multiWorkspace: boolean;
 
   constructor(defaultCwd = process.cwd(), opts: TurnlessMcpServerOptions = {}) {
     this.defaultCwd = defaultCwd;
     this.instructionsProvider = opts.instructionsProvider;
+    this.multiWorkspace = Boolean(opts.multiWorkspace);
   }
 
   registerTool(tool: McpToolDefinition): void {
@@ -62,10 +74,11 @@ export class TurnlessMcpServer {
   }
 
   listTools(): Array<Omit<McpToolDefinition, 'handler'>> {
-    return [...this.tools.values()].map(({ name, description, inputSchema }) => ({
+    return [...this.tools.values()].map(({ name, description, inputSchema, annotations }) => ({
       name,
       description,
       inputSchema,
+      ...(annotations ? { annotations } : {}),
     }));
   }
 
@@ -141,7 +154,7 @@ export class TurnlessMcpServer {
       }
 
       try {
-        const result = await tool.handler(args, this.defaultCwd);
+        const result = await tool.handler(args, this.defaultCwd, { multiWorkspace: this.multiWorkspace });
         writeResponse({
           jsonrpc: '2.0',
           id,

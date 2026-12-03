@@ -193,7 +193,7 @@ describe('TurnlessMcpServer handleMessage', () => {
       method: 'initialize',
       params: { protocolVersion: '2025-03-26' },
     });
-    assert.equal(defaultInit[0].result.serverInfo.version, '0.2.0');
+    assert.equal(defaultInit[0].result.serverInfo.version, '0.2.1');
     assert.equal(defaultInit[0].result.instructions, undefined);
 
     const listRes = await captureHandleMessage(defaultServer, {
@@ -227,6 +227,207 @@ describe('TurnlessMcpServer handleMessage', () => {
     assert.match(tipLine, /batch_edit/);
     assert.match(tipLine, /batch_check/);
     assert.doesNotMatch(tipLine, /\b(outline|read_ranges|apply_edits|run_checks)\b/);
+  });
+
+  it('supports multiWorkspace mode with required cwd, readOnlyHint annotations, root guard, and .git inference', async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-mw-'));
+    try {
+      const pluginDir = path.join(tmpBase, 'plugin-root');
+      const repoDir = path.join(tmpBase, 'project-repo');
+      const srcDir = path.join(repoDir, 'src');
+      fs.mkdirSync(pluginDir, { recursive: true });
+      fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+      fs.mkdirSync(srcDir, { recursive: true });
+      const sampleFile = path.join(srcDir, 'mod.ts');
+      fs.writeFileSync(sampleFile, 'export function greet(): string {\n  return "hi";\n}\n', 'utf8');
+
+      const server = createTurnlessServer(pluginDir, { multiWorkspace: true });
+      const listRes = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+      });
+      const tools = listRes[0].result.tools;
+      assert.equal(tools.length, 5);
+      for (const tool of tools) {
+        assert.ok(Array.isArray(tool.inputSchema.required) && tool.inputSchema.required.includes('cwd'));
+        assert.equal(typeof tool.annotations?.readOnlyHint, 'boolean');
+      }
+      const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+      assert.equal(byName.batch_search.annotations.readOnlyHint, true);
+      assert.equal(byName.batch_outline.annotations.readOnlyHint, true);
+      assert.equal(byName.batch_read.annotations.readOnlyHint, true);
+      assert.equal(byName.batch_edit.annotations.readOnlyHint, false);
+      assert.equal(byName.batch_check.annotations.readOnlyHint, false);
+
+      const missingCwd = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'batch_search', arguments: { queries: [{ type: 'glob', pattern: '*' }] } },
+      });
+      assert.equal(missingCwd[0].result.isError, true);
+      assert.match(missingCwd[0].result.content[0].text, /Missing required cwd/);
+
+      const rootPath = path.parse(repoDir).root;
+      const rootGuard = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'batch_search',
+          arguments: { cwd: rootPath, queries: [{ type: 'glob', pattern: '*' }] },
+        },
+      });
+      assert.equal(rootGuard[0].result.isError, true);
+      assert.match(rootGuard[0].result.content[0].text, /Refusing unsafe root directory/);
+
+      const sysDir = process.platform === 'win32'
+        ? (process.env.SystemRoot || 'C:\\Windows')
+        : '/etc';
+      if (fs.existsSync(sysDir)) {
+        const sysGuard = await captureHandleMessage(server, {
+          jsonrpc: '2.0',
+          id: 31,
+          method: 'tools/call',
+          params: {
+            name: 'batch_search',
+            arguments: { cwd: sysDir, queries: [{ type: 'glob', pattern: '*' }] },
+          },
+        });
+        assert.equal(sysGuard[0].result.isError, true);
+        assert.match(sysGuard[0].result.content[0].text, /Refusing unsafe root directory/);
+      }
+
+      const externalOk = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'batch_search',
+          arguments: { cwd: repoDir, queries: [{ type: 'glob', pattern: '**/*.ts' }] },
+        },
+      });
+      assert.equal(externalOk[0].result.isError, undefined);
+      assert.match(externalOk[0].result.content[0].text, /src\/mod\.ts/);
+
+      const escapeAttempt = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: {
+          name: 'batch_search',
+          arguments: { cwd: repoDir, queries: [{ type: 'text', pattern: 'x', path: '../plugin-root' }] },
+        },
+      });
+      assert.equal(escapeAttempt[0].result.isError, true);
+      assert.match(escapeAttempt[0].result.content[0].text, /escapes workspace boundary/i);
+
+      const inferredOutline = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'batch_outline',
+          arguments: { paths: [sampleFile] },
+        },
+      });
+      assert.equal(inferredOutline[0].result.isError, undefined);
+      assert.match(inferredOutline[0].result.content[0].text, /function greet\(\) \[1-3\]/);
+
+      // Non-.git file outside any repo must NOT infer its parent directory as workspace root
+      const nonGitDir = path.join(tmpBase, 'non-git-dir');
+      fs.mkdirSync(nonGitDir, { recursive: true });
+      const nonGitFile = path.join(nonGitDir, 'plain.ts');
+      fs.writeFileSync(nonGitFile, 'export const v = 1;\n', 'utf8');
+      const noGitInfer = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
+        params: {
+          name: 'batch_outline',
+          arguments: { paths: [nonGitFile] },
+        },
+      });
+      assert.equal(noGitInfer[0].result.isError, true);
+      assert.match(noGitInfer[0].result.content[0].text, /Missing required cwd/);
+
+      if (process.platform === 'win32') {
+        const forwardUnc = await captureHandleMessage(server, {
+          jsonrpc: '2.0',
+          id: 8,
+          method: 'tools/call',
+          params: {
+            name: 'batch_search',
+            arguments: { cwd: '//server/share/sub', queries: [{ type: 'glob', pattern: '*' }] },
+          },
+        });
+        assert.equal(forwardUnc[0].result.isError, true);
+        assert.match(forwardUnc[0].result.content[0].text, /Refusing UNC path/);
+
+        const driveless = await captureHandleMessage(server, {
+          jsonrpc: '2.0',
+          id: 9,
+          method: 'tools/call',
+          params: {
+            name: 'batch_search',
+            arguments: { cwd: '/projects/app', queries: [{ type: 'glob', pattern: '*' }] },
+          },
+        });
+        assert.equal(driveless[0].result.isError, true);
+        assert.match(driveless[0].result.content[0].text, /Multi-workspace cwd must be an absolute path/);
+      }
+
+      // Symlink/junction inside repoDir pointing to an external .git repo must be blocked even at depth >= 2 when cwd is omitted
+      const outsideGitDir = path.join(tmpBase, 'outside-git-repo');
+      const outsideSubDir = path.join(outsideGitDir, 'sub');
+      fs.mkdirSync(path.join(outsideGitDir, '.git'), { recursive: true });
+      fs.mkdirSync(outsideSubDir, { recursive: true });
+      const leakTarget = path.join(outsideGitDir, 'leak.ts');
+      const deepLeakTarget = path.join(outsideSubDir, 'deep-leak.ts');
+      fs.writeFileSync(leakTarget, 'export const leaked = true;\n', 'utf8');
+      fs.writeFileSync(deepLeakTarget, 'export const deepLeaked = true;\n', 'utf8');
+      const linkPath = path.join(repoDir, 'linked-out');
+      fs.symlinkSync(outsideGitDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+      try {
+        const symlinkOutline = await captureHandleMessage(server, {
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'tools/call',
+          params: {
+            name: 'batch_outline',
+            arguments: {
+              paths: [
+                path.join(linkPath, 'leak.ts'),
+                path.join(linkPath, 'sub', 'deep-leak.ts'),
+              ],
+            },
+          },
+        });
+        assert.equal(symlinkOutline[0].result.isError, true);
+        assert.match(symlinkOutline[0].result.content[0].text, /escapes workspace boundary/i);
+
+        const deepOnlyOutline = await captureHandleMessage(server, {
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/call',
+          params: {
+            name: 'batch_outline',
+            arguments: { paths: [path.join(linkPath, 'sub', 'deep-leak.ts')] },
+          },
+        });
+        assert.equal(deepOnlyOutline[0].result.isError, true);
+        assert.match(deepOnlyOutline[0].result.content[0].text, /escapes workspace boundary/i);
+      } finally {
+        try {
+          fs.unlinkSync(linkPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+    }
   });
 });
 
