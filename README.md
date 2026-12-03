@@ -4,7 +4,7 @@
 
 [Tiếng Việt (README.vi.md)](README.vi.md) · [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
-`turnless` is a **zero-runtime-dependency** TypeScript MCP toolkit that bundles five size-capped, workspace-contained batch tools (`batch_search`, `batch_outline`, `batch_read`, `batch_edit`, `batch_check` — **7,198 bytes** combined `tools/list` schema), session-start workspace snapshots, and host-specific tool-routing rules for **Claude Code**, **Cursor**, **OMP (Oh My Pi)**, **Antigravity (`agy`)**, **Codex CLI**, **DeepSeek Harness (`dsh`)**, **Gemini CLI**, and **OpenCode**.
+`turnless` is a **zero-runtime-dependency** TypeScript MCP toolkit that bundles five size-capped, workspace-contained batch tools (`batch_search`, `batch_outline`, `batch_read`, `batch_edit`, `batch_check` — **7,610 bytes** combined `tools/list` schema), session-start workspace snapshots, and host-specific tool-routing rules for **Claude Code**, **Cursor**, **OMP (Oh My Pi)**, **Antigravity (`agy`)**, **Codex CLI**, **DeepSeek Harness (`dsh`)**, **Gemini CLI**, and **OpenCode**.
 
 ---
 

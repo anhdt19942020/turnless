@@ -34,8 +34,8 @@ function printHelp(): void {
   const text = `turnless v${VERSION} — Fewer turns, fewer tokens across 8 AI coding harnesses
 
 Usage:
-  turnless serve [--cwd <dir>] [--snapshot-instructions]
-  turnless mcp [--cwd <dir>] [--snapshot-instructions]
+  turnless serve [--cwd <dir>] [--snapshot-instructions] [--multi-workspace]
+  turnless mcp [--cwd <dir>] [--snapshot-instructions] [--multi-workspace]
   turnless install --host <host> [--scope user|project] [--dry-run] [--json] [--cwd <dir>]
   turnless doctor --host <host> [--scope user|project] [--json] [--cwd <dir>]
   turnless uninstall --host <host> [--scope user|project] [--dry-run] [--json] [--cwd <dir>]
@@ -102,6 +102,7 @@ async function main(): Promise<void> {
       json: { type: 'boolean', default: false },
       stdio: { type: 'boolean', default: false },
       'snapshot-instructions': { type: 'boolean', default: false },
+      'multi-workspace': { type: 'boolean', default: false },
       version: { type: 'boolean', short: 'v', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
@@ -125,6 +126,7 @@ async function main(): Promise<void> {
   if (command === 'serve' || command === 'mcp') {
     createTurnlessServer(cwd, {
       snapshotInstructions: Boolean(values['snapshot-instructions']),
+      multiWorkspace: Boolean(values['multi-workspace']),
     }).startStdio();
     return;
   }

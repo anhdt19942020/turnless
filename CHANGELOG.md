@@ -2,6 +2,12 @@
 
 All notable changes to `turnless` will be documented in this file.
 
+## [0.2.1] - 2026-12-03
+
+### Fixed & Added
+- **`antigravity` (`agy`):** Marked all 5 `batch_*` tools `"eager": true` in `mcp_config.json`, wired user-scope plugin installations to run `server.mjs --multi-workspace` (and project-scope with `--cwd <dir>`), added Antigravity `doctor` checks for eager tools and scope args, and prepended multi-workspace `cwd` routing guidance to `rules/AGENTS.md`.
+- **MCP multi-workspace mode & tool annotations:** Added opt-in `--multi-workspace` flag to `turnless serve`, `turnless mcp`, and `server-entry.ts` (making `cwd` required in `tools/list`, validating absolute non-root/non-system workspace roots, and supporting `.git` root inference from absolute file paths), plus MCP `annotations` (`readOnlyHint`, `destructiveHint`, `openWorldHint`) on all 5 tools.
+
 ## [0.2.0] - 2026-12-02
 
 ### Breaking Changes

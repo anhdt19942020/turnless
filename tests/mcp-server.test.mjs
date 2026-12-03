@@ -193,7 +193,7 @@ describe('TurnlessMcpServer handleMessage', () => {
       method: 'initialize',
       params: { protocolVersion: '2025-03-26' },
     });
-    assert.equal(defaultInit[0].result.serverInfo.version, '0.2.0');
+    assert.equal(defaultInit[0].result.serverInfo.version, '0.2.1');
     assert.equal(defaultInit[0].result.instructions, undefined);
 
     const listRes = await captureHandleMessage(defaultServer, {
@@ -227,6 +227,99 @@ describe('TurnlessMcpServer handleMessage', () => {
     assert.match(tipLine, /batch_edit/);
     assert.match(tipLine, /batch_check/);
     assert.doesNotMatch(tipLine, /\b(outline|read_ranges|apply_edits|run_checks)\b/);
+  });
+
+  it('supports multiWorkspace mode with required cwd, readOnlyHint annotations, root guard, and .git inference', async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-mw-'));
+    try {
+      const pluginDir = path.join(tmpBase, 'plugin-root');
+      const repoDir = path.join(tmpBase, 'project-repo');
+      const srcDir = path.join(repoDir, 'src');
+      fs.mkdirSync(pluginDir, { recursive: true });
+      fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+      fs.mkdirSync(srcDir, { recursive: true });
+      const sampleFile = path.join(srcDir, 'mod.ts');
+      fs.writeFileSync(sampleFile, 'export function greet(): string {\n  return "hi";\n}\n', 'utf8');
+
+      const server = createTurnlessServer(pluginDir, { multiWorkspace: true });
+      const listRes = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+      });
+      const tools = listRes[0].result.tools;
+      assert.equal(tools.length, 5);
+      for (const tool of tools) {
+        assert.ok(Array.isArray(tool.inputSchema.required) && tool.inputSchema.required.includes('cwd'));
+        assert.equal(typeof tool.annotations?.readOnlyHint, 'boolean');
+      }
+      const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+      assert.equal(byName.batch_search.annotations.readOnlyHint, true);
+      assert.equal(byName.batch_outline.annotations.readOnlyHint, true);
+      assert.equal(byName.batch_read.annotations.readOnlyHint, true);
+      assert.equal(byName.batch_edit.annotations.readOnlyHint, false);
+      assert.equal(byName.batch_check.annotations.readOnlyHint, false);
+
+      const missingCwd = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'batch_search', arguments: { queries: [{ type: 'glob', pattern: '*' }] } },
+      });
+      assert.equal(missingCwd[0].result.isError, true);
+      assert.match(missingCwd[0].result.content[0].text, /Missing required cwd/);
+
+      const rootPath = path.parse(repoDir).root;
+      const rootGuard = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'batch_search',
+          arguments: { cwd: rootPath, queries: [{ type: 'glob', pattern: '*' }] },
+        },
+      });
+      assert.equal(rootGuard[0].result.isError, true);
+      assert.match(rootGuard[0].result.content[0].text, /Refusing unsafe root directory/);
+
+      const externalOk = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'batch_search',
+          arguments: { cwd: repoDir, queries: [{ type: 'glob', pattern: '**/*.ts' }] },
+        },
+      });
+      assert.equal(externalOk[0].result.isError, undefined);
+      assert.match(externalOk[0].result.content[0].text, /src\/mod\.ts/);
+
+      const escapeAttempt = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: {
+          name: 'batch_search',
+          arguments: { cwd: repoDir, queries: [{ type: 'text', pattern: 'x', path: '../plugin-root' }] },
+        },
+      });
+      assert.equal(escapeAttempt[0].result.isError, true);
+      assert.match(escapeAttempt[0].result.content[0].text, /escapes workspace boundary/i);
+
+      const inferredOutline = await captureHandleMessage(server, {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'batch_outline',
+          arguments: { paths: [sampleFile] },
+        },
+      });
+      assert.equal(inferredOutline[0].result.isError, undefined);
+      assert.match(inferredOutline[0].result.content[0].text, /function greet\(\) \[1-3\]/);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 });
 

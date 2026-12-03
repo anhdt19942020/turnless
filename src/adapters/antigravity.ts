@@ -81,11 +81,21 @@ export async function install(opts: AdapterOptions = {}): Promise<AdapterActionR
     description: 'Fewer turns, fewer tokens for Antigravity',
     license: 'MIT',
   };
+  const mcpArgs = paths.scope === 'project'
+    ? [paths.installedServerPath, '--cwd', paths.cwd]
+    : [paths.installedServerPath, '--multi-workspace'];
   const mcpConfig = {
     mcpServers: {
       turnless: {
         command: 'node',
-        args: [paths.installedServerPath],
+        args: mcpArgs,
+        tools: {
+          batch_search: { eager: true },
+          batch_outline: { eager: true },
+          batch_read: { eager: true },
+          batch_edit: { eager: true },
+          batch_check: { eager: true },
+        },
       },
     },
   };
@@ -188,15 +198,27 @@ export async function doctor(opts: AdapterOptions = {}): Promise<DoctorResult> {
       : `Missing files: ${missingFiles.join(', ')}`,
   });
 
+  const requiredTools = ['batch_search', 'batch_outline', 'batch_read', 'batch_edit', 'batch_check'];
+  const expectedScopeArg = paths.scope === 'project' ? '--cwd' : '--multi-workspace';
+
   try {
     const { exists, data } = readJsonRecord(paths.mcpConfigPath);
-    const hasTurnless = exists && isPlainObject(data.mcpServers) && isPlainObject(data.mcpServers.turnless);
+    const serverEntry = exists && isPlainObject(data.mcpServers) && isPlainObject(data.mcpServers.turnless)
+      ? data.mcpServers.turnless
+      : undefined;
+    const argsList = Array.isArray(serverEntry?.args) ? serverEntry.args : [];
+    const hasScopeArg = argsList.includes(expectedScopeArg);
+    const toolsMap = isPlainObject(serverEntry?.tools) ? serverEntry.tools : {};
+    const eagerOk = requiredTools.every(
+      (name) => isPlainObject(toolsMap[name]) && toolsMap[name].eager === true,
+    );
+    const hasTurnless = Boolean(serverEntry) && hasScopeArg && eagerOk;
     checks.push({
       name: 'mcp-config',
       ok: hasTurnless,
       detail: hasTurnless
-        ? `Found mcpServers.turnless in ${paths.mcpConfigPath}`
-        : `Missing mcpServers.turnless in ${paths.mcpConfigPath}`,
+        ? `Found eager mcpServers.turnless (${expectedScopeArg}) in ${paths.mcpConfigPath}`
+        : `Missing eager tools or ${expectedScopeArg} in mcpServers.turnless (${paths.mcpConfigPath})`,
     });
   } catch (err) {
     checks.push({ name: 'mcp-config', ok: false, detail: (err as Error).message });
@@ -227,7 +249,8 @@ export async function doctor(opts: AdapterOptions = {}): Promise<DoctorResult> {
   });
 
   if (fs.existsSync(paths.installedServerPath)) {
-    checks.push(await probeMcpStdio(paths.installedServerPath, paths.cwd));
+    const extraArgs = paths.scope === 'user' ? ['--multi-workspace'] : ['--cwd', paths.cwd];
+    checks.push(await probeMcpStdio(paths.installedServerPath, paths.cwd, { extraArgs }));
   } else {
     checks.push({ name: 'mcp-stdio', ok: false, detail: `Server binary missing: ${paths.installedServerPath}` });
   }

@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import { capOutput, clampMaxChars } from '../core/budget.js';
 import { isBinaryBuffer } from '../core/fs-utils.js';
-import { resolveSafePath } from '../core/safety.js';
-import type { McpToolDefinition, ToolCallResult } from '../mcp/server.js';
+import { resolveRootCwd, resolveSafePath } from '../core/safety.js';
+import type { McpToolDefinition, ToolCallResult, ToolHandlerContext } from '../mcp/server.js';
 import { parseFileOutline, type OutlineEntry } from './outline.js';
 
 interface FileRangeRequest {
@@ -385,6 +385,7 @@ export const readRangesTool: McpToolDefinition = {
   name: 'batch_read',
   description:
     'Read targeted 1-based line ranges or named symbols across multiple files in one call using structured `files`, shorthand `specs` ("path:1-20,50-80"), or `path` + `symbols`/`ranges`.',
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   inputSchema: {
     type: 'object',
     properties: {
@@ -447,22 +448,24 @@ export const readRangesTool: McpToolDefinition = {
     },
   },
 
-  async handler(args: Record<string, unknown>, defaultCwd: string): Promise<ToolCallResult> {
-    const requestedCwd = args.cwd === undefined ? '.' : args.cwd;
-    if (typeof requestedCwd !== 'string' || requestedCwd.trim().length === 0) {
-      return { content: [{ type: 'text', text: 'Invalid cwd: must be a non-empty string' }], isError: true };
-    }
-
-    const safeCwd = resolveSafePath(defaultCwd, requestedCwd);
-    if (!safeCwd.ok) {
-      return { content: [{ type: 'text', text: safeCwd.error }], isError: true };
-    }
-    const targetCwd = safeCwd.resolved;
-
+  async handler(
+    args: Record<string, unknown>,
+    defaultCwd: string,
+    context?: ToolHandlerContext,
+  ): Promise<ToolCallResult> {
     const normalized = normalizeRequests(args);
     if (!normalized.ok) {
       return { content: [{ type: 'text', text: normalized.error }], isError: true };
     }
+
+    const rootRes = resolveRootCwd(args.cwd, defaultCwd, {
+      multiWorkspace: context?.multiWorkspace,
+      candidatePaths: normalized.requests.map((r) => r.path),
+    });
+    if (!rootRes.ok) {
+      return { content: [{ type: 'text', text: rootRes.error }], isError: true };
+    }
+    const targetCwd = rootRes.cwd;
 
     let hasSafetyError = false;
     const blocks: string[] = [];
