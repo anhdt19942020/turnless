@@ -282,6 +282,23 @@ describe('TurnlessMcpServer handleMessage', () => {
       assert.equal(rootGuard[0].result.isError, true);
       assert.match(rootGuard[0].result.content[0].text, /Refusing unsafe root directory/);
 
+      const sysDir = process.platform === 'win32'
+        ? (process.env.SystemRoot || 'C:\\Windows')
+        : '/etc';
+      if (fs.existsSync(sysDir)) {
+        const sysGuard = await captureHandleMessage(server, {
+          jsonrpc: '2.0',
+          id: 31,
+          method: 'tools/call',
+          params: {
+            name: 'batch_search',
+            arguments: { cwd: sysDir, queries: [{ type: 'glob', pattern: '*' }] },
+          },
+        });
+        assert.equal(sysGuard[0].result.isError, true);
+        assert.match(sysGuard[0].result.content[0].text, /Refusing unsafe root directory/);
+      }
+
       const externalOk = await captureHandleMessage(server, {
         jsonrpc: '2.0',
         id: 4,
@@ -361,11 +378,15 @@ describe('TurnlessMcpServer handleMessage', () => {
         assert.match(driveless[0].result.content[0].text, /Multi-workspace cwd must be an absolute path/);
       }
 
-      // Symlink/junction inside repoDir pointing to an external .git repo must be blocked even when cwd is omitted
+      // Symlink/junction inside repoDir pointing to an external .git repo must be blocked even at depth >= 2 when cwd is omitted
       const outsideGitDir = path.join(tmpBase, 'outside-git-repo');
+      const outsideSubDir = path.join(outsideGitDir, 'sub');
       fs.mkdirSync(path.join(outsideGitDir, '.git'), { recursive: true });
+      fs.mkdirSync(outsideSubDir, { recursive: true });
       const leakTarget = path.join(outsideGitDir, 'leak.ts');
+      const deepLeakTarget = path.join(outsideSubDir, 'deep-leak.ts');
       fs.writeFileSync(leakTarget, 'export const leaked = true;\n', 'utf8');
+      fs.writeFileSync(deepLeakTarget, 'export const deepLeaked = true;\n', 'utf8');
       const linkPath = path.join(repoDir, 'linked-out');
       fs.symlinkSync(outsideGitDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
       try {
@@ -375,11 +396,28 @@ describe('TurnlessMcpServer handleMessage', () => {
           method: 'tools/call',
           params: {
             name: 'batch_outline',
-            arguments: { paths: [path.join(linkPath, 'leak.ts')] },
+            arguments: {
+              paths: [
+                path.join(linkPath, 'leak.ts'),
+                path.join(linkPath, 'sub', 'deep-leak.ts'),
+              ],
+            },
           },
         });
         assert.equal(symlinkOutline[0].result.isError, true);
         assert.match(symlinkOutline[0].result.content[0].text, /escapes workspace boundary/i);
+
+        const deepOnlyOutline = await captureHandleMessage(server, {
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/call',
+          params: {
+            name: 'batch_outline',
+            arguments: { paths: [path.join(linkPath, 'sub', 'deep-leak.ts')] },
+          },
+        });
+        assert.equal(deepOnlyOutline[0].result.isError, true);
+        assert.match(deepOnlyOutline[0].result.content[0].text, /escapes workspace boundary/i);
       } finally {
         try {
           fs.unlinkSync(linkPath);

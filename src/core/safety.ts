@@ -486,6 +486,9 @@ function validateMultiWorkspaceDir(rawDir: string): { ok: true; cwd: string } | 
   if (!fs.statSync(realDir).isDirectory()) {
     return { ok: false, error: `cwd is not an existing directory: ${rawDir}` };
   }
+  if (isUncPath(realDir)) {
+    return { ok: false, error: `Refusing UNC path as workspace: ${rawDir}` };
+  }
 
   const rawSystemRoots = IS_WINDOWS
     ? [path.resolve(process.env.SystemRoot?.trim() || 'C:\\Windows')]
@@ -528,6 +531,23 @@ function commonAncestorDir(dirs: readonly string[]): string {
   return shared.join(path.sep);
 }
 
+function hasSymlinkSegmentBetween(ancestor: string, descendant: string): boolean {
+  const rel = path.relative(ancestor, descendant);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  let current = ancestor;
+  for (const part of rel.split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function inferMultiWorkspaceRoot(candidatePaths: readonly string[]): string | null {
   if (candidatePaths.length === 0) return null;
 
@@ -539,7 +559,8 @@ function inferMultiWorkspaceRoot(candidatePaths: readonly string[]): string | nu
       return null;
     }
 
-    // Walk lexically without following symlinks so out-of-repo symlinks still fail containment later.
+    // Start from the lexical path (stopping above any missing tail or leaf symlink)
+    // and later ignore inner .git roots reached through a symlink inside an enclosing repo.
     const lexical = path.resolve(trimmed);
     let dir = fs.existsSync(lexical) && fs.lstatSync(lexical).isDirectory()
       ? lexical
@@ -560,14 +581,28 @@ function inferMultiWorkspaceRoot(candidatePaths: readonly string[]): string | nu
     return null;
   }
 
+  const gitRoots: string[] = [];
   let cursor = common;
   while (path.dirname(cursor) !== cursor) {
     if (fs.existsSync(path.join(cursor, '.git'))) {
-      return cursor;
+      gitRoots.push(cursor);
     }
     cursor = path.dirname(cursor);
   }
-  return null;
+  if (gitRoots.length === 0) {
+    return null;
+  }
+
+  for (let i = 0; i < gitRoots.length; i++) {
+    const innerRoot = gitRoots[i]!;
+    const crossesSymlinkFromOuterRepo = gitRoots
+      .slice(i + 1)
+      .some((outerRoot) => hasSymlinkSegmentBetween(outerRoot, innerRoot));
+    if (!crossesSymlinkFromOuterRepo) {
+      return innerRoot;
+    }
+  }
+  return gitRoots[gitRoots.length - 1]!;
 }
 
 /**
