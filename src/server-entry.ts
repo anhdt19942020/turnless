@@ -2,7 +2,12 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createTurnlessServer } from './mcp/create-server.js';
 
-export { createTurnlessServer, type CreateServerOptions } from './mcp/create-server.js';
+export {
+  CLAUDE_ROUTING_INSTRUCTIONS,
+  CLAUDE_ROUTING_INSTRUCTIONS_PREFIX,
+  createTurnlessServer,
+  type CreateServerOptions,
+} from './mcp/create-server.js';
 
 function parseEntryCwd(argv: string[]): string {
   for (let i = 0; i < argv.length; i++) {
@@ -30,5 +35,6 @@ if (isMainEntry() || process.argv.includes('--stdio')) {
   createTurnlessServer(parseEntryCwd(process.argv), {
     snapshotInstructions: process.argv.includes('--snapshot-instructions'),
     multiWorkspace: process.argv.includes('--multi-workspace'),
+    claudeMode: process.argv.includes('--claude'),
   }).startStdio();
 }

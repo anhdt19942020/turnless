@@ -281,6 +281,9 @@ export function removeTurnlessSessionStartFromJson(
 export interface ProbeMcpOptions {
   extraArgs?: string[];
   expectInstructions?: boolean;
+  expectInstructionsPrefix?: string;
+  forbidInstructionsSubstring?: string;
+  expectAlwaysLoadTools?: readonly string[];
 }
 
 export async function probeMcpStdio(
@@ -300,7 +303,10 @@ export async function probeMcpStdio(
     let stderr = '';
     let settled = false;
     let initOk = false;
+    let initInstructions: string | undefined;
     let instructionsOk = !opts.expectInstructions;
+    let gotToolsList = false;
+    let rawTools: Array<{ name?: string; _meta?: Record<string, unknown> }> = [];
     let toolsFound: string[] = [];
 
     const finish = (ok: boolean, detail: string): void => {
@@ -328,17 +334,20 @@ export async function probeMcpStdio(
             result?: {
               serverInfo?: { name?: string };
               instructions?: unknown;
-              tools?: Array<{ name?: string }>;
+              tools?: Array<{ name?: string; _meta?: Record<string, unknown> }>;
             };
           };
           if (msg.id === 1 && msg.result?.serverInfo?.name === 'turnless') {
             initOk = true;
+            initInstructions = typeof msg.result.instructions === 'string' ? msg.result.instructions : undefined;
             if (opts.expectInstructions) {
-              instructionsOk = typeof msg.result.instructions === 'string' && msg.result.instructions.trim().length > 0;
+              instructionsOk = Boolean(initInstructions && initInstructions.trim().length > 0);
             }
           }
           if (msg.id === 2 && Array.isArray(msg.result?.tools)) {
-            toolsFound = msg.result.tools
+            gotToolsList = true;
+            rawTools = msg.result.tools;
+            toolsFound = rawTools
               .map((t) => t.name)
               .filter((n): n is string => typeof n === 'string');
           }
@@ -347,23 +356,63 @@ export async function probeMcpStdio(
         }
       }
 
-      if (initOk && toolsFound.length > 0) {
-        if (!instructionsOk) {
-          finish(false, 'MCP initialize missing non-empty instructions snapshot');
+      if (!initOk || !gotToolsList) return;
+
+      if (!instructionsOk) {
+        finish(false, 'MCP initialize missing non-empty instructions snapshot');
+        return;
+      }
+      if (
+        opts.expectInstructionsPrefix
+        && (!initInstructions || !initInstructions.startsWith(opts.expectInstructionsPrefix))
+      ) {
+        finish(false, 'MCP initialize.instructions missing expected routing prefix');
+        return;
+      }
+      if (
+        opts.forbidInstructionsSubstring
+        && initInstructions?.includes(opts.forbidInstructionsSubstring)
+      ) {
+        finish(false, 'MCP initialize.instructions unexpectedly included forbidden content');
+        return;
+      }
+
+      const missing = REQUIRED_TOOLS.filter((t) => !toolsFound.includes(t));
+      const extra = toolsFound.filter((t) => !(REQUIRED_TOOLS as readonly string[]).includes(t));
+      if (missing.length > 0 || extra.length > 0) {
+        finish(
+          false,
+          `Unexpected MCP tool list (missing: [${missing.join(', ')}], extra: [${extra.join(', ')}])`,
+        );
+        return;
+      }
+
+      if (opts.expectAlwaysLoadTools) {
+        const bytes = Buffer.byteLength(JSON.stringify({ tools: rawTools }), 'utf8');
+        if (bytes >= 8000) {
+          finish(false, `MCP tools/list exceeded 8000 UTF-8 bytes (${bytes})`);
           return;
         }
-        const missing = REQUIRED_TOOLS.filter((t) => !toolsFound.includes(t));
-        const extra = toolsFound.filter((t) => !(REQUIRED_TOOLS as readonly string[]).includes(t));
-        if (missing.length === 0 && extra.length === 0) {
-          const suffix = opts.expectInstructions ? ' + initialize.instructions' : '';
-          finish(true, `Verified MCP initialize${suffix} and all ${REQUIRED_TOOLS.length} tools`);
-        } else {
-          finish(
-            false,
-            `Unexpected MCP tool list (missing: [${missing.join(', ')}], extra: [${extra.join(', ')}])`,
-          );
+        const expectedSet = new Set(opts.expectAlwaysLoadTools);
+        const metaValid = rawTools.every((t) => {
+          const name = typeof t.name === 'string' ? t.name : '';
+          if (expectedSet.has(name)) {
+            return isPlainObject(t._meta) && t._meta['anthropic/alwaysLoad'] === true;
+          }
+          return t._meta === undefined;
+        });
+        if (!metaValid) {
+          finish(false, 'MCP tools/list _meta anthropic/alwaysLoad mismatch');
+          return;
         }
       }
+
+      const suffixes: string[] = [];
+      if (opts.expectInstructions) suffixes.push('initialize.instructions');
+      if (opts.expectInstructionsPrefix) suffixes.push('routing instructions');
+      if (opts.expectAlwaysLoadTools) suffixes.push(`alwaysLoad(${opts.expectAlwaysLoadTools.join(', ')})`);
+      const suffix = suffixes.length > 0 ? ` + ${suffixes.join(' + ')}` : '';
+      finish(true, `Verified MCP initialize${suffix} and all ${REQUIRED_TOOLS.length} tools`);
     };
 
     child.stdout.on('data', (chunk: Buffer) => {

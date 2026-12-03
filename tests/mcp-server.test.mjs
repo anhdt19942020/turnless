@@ -229,6 +229,105 @@ describe('TurnlessMcpServer handleMessage', () => {
     assert.doesNotMatch(tipLine, /\b(outline|read_ranges|apply_edits|run_checks)\b/);
   });
 
+  it('supports claudeMode routing instructions, batch_search alwaysLoad _meta, and <8000-byte wire payload without changing defaults', async () => {
+    const expectedPrefix =
+      'For 2+ independent searches, use one `batch_search` call with `queries[]` instead of separate Grep, Glob, or shell searches.';
+
+    const claudeServer = createTurnlessServer(ROOT_DIR, { claudeMode: true });
+    const claudeInit = await captureHandleMessage(claudeServer, {
+      jsonrpc: '2.0',
+      id: 40,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26' },
+    });
+    const instr = claudeInit[0].result.instructions;
+    assert.equal(typeof instr, 'string');
+    assert.ok(instr.startsWith(expectedPrefix));
+    assert.doesNotMatch(instr, /turnless workspace snapshot/);
+    assert.ok(instr.length < 400, `Expected concise Claude instructions, got ${instr.length} chars`);
+
+    const claudeList = await captureHandleMessage(claudeServer, {
+      jsonrpc: '2.0',
+      id: 41,
+      method: 'tools/list',
+    });
+    const claudeTools = claudeList[0].result.tools;
+    assert.deepEqual(
+      claudeTools.map((t) => t.name),
+      ['batch_search', 'batch_outline', 'batch_read', 'batch_edit', 'batch_check'],
+    );
+    assert.deepEqual(claudeTools[0]._meta, { 'anthropic/alwaysLoad': true });
+    assert.equal(claudeTools.slice(1).every((t) => t._meta === undefined), true);
+    const claudeBytes = Buffer.byteLength(JSON.stringify({ tools: claudeTools }), 'utf8');
+    assert.ok(claudeBytes < 8000, `Expected Claude tools/list < 8000 bytes, got ${claudeBytes}`);
+
+    const claudeMwServer = createTurnlessServer(ROOT_DIR, { claudeMode: true, multiWorkspace: true });
+    const claudeMwList = await captureHandleMessage(claudeMwServer, {
+      jsonrpc: '2.0',
+      id: 42,
+      method: 'tools/list',
+    });
+    const claudeMwBytes = Buffer.byteLength(JSON.stringify({ tools: claudeMwList[0].result.tools }), 'utf8');
+    assert.ok(claudeMwBytes < 8000, `Expected Claude+multiWorkspace tools/list < 8000 bytes, got ${claudeMwBytes}`);
+
+    const combinedServer = createTurnlessServer(ROOT_DIR, { claudeMode: true, snapshotInstructions: true });
+    const combinedInit = await captureHandleMessage(combinedServer, {
+      jsonrpc: '2.0',
+      id: 43,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26' },
+    });
+    assert.ok(combinedInit[0].result.instructions.startsWith(expectedPrefix));
+    assert.match(combinedInit[0].result.instructions, /turnless workspace snapshot/);
+
+    const runStdioEntry = async (extraArgs) => {
+      const child = spawn(process.execPath, [path.join(bundleDir, 'server-entry.mjs'), '--cwd', ROOT_DIR, ...extraArgs], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString('utf8');
+      });
+      const reqs = [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+        JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      ];
+      child.stdin.write(`${reqs.join('\n')}\n`);
+      child.stdin.end();
+      const exitCode = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          reject(new Error('server-entry stdio timed out'));
+        }, 8000);
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      assert.equal(exitCode, 0, `stderr: ${stderr}`);
+      return stdout.trim().split('\n').map((line) => JSON.parse(line));
+    };
+
+    const claudeWire = await runStdioEntry(['--claude']);
+    assert.equal(claudeWire.length, 2);
+    assert.ok(claudeWire[0].result.instructions.startsWith(expectedPrefix));
+    assert.doesNotMatch(claudeWire[0].result.instructions, /turnless workspace snapshot/);
+    assert.deepEqual(claudeWire[1].result.tools[0]._meta, { 'anthropic/alwaysLoad': true });
+    assert.equal(claudeWire[1].result.tools.slice(1).every((t) => t._meta === undefined), true);
+    assert.ok(Buffer.byteLength(JSON.stringify({ tools: claudeWire[1].result.tools }), 'utf8') < 8000);
+
+    const defaultWire = await runStdioEntry([]);
+    assert.equal(defaultWire.length, 2);
+    assert.equal(defaultWire[0].result.instructions, undefined);
+    assert.equal(defaultWire[1].result.tools.every((t) => t._meta === undefined), true);
+  });
+
   it('supports multiWorkspace mode with required cwd, readOnlyHint annotations, root guard, and .git inference', async () => {
     const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-mw-'));
     try {
