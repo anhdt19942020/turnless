@@ -30,7 +30,33 @@ export interface LiveTaskSpec {
   validate: (repoDir: string, finalResultText: string, toolEnv: NodeJS.ProcessEnv) => TaskValidationResult;
 }
 
+export type LiveComparisonMode = 'control-vs-turnless' | 'ab-servers';
+
+export interface ToolCallBreakdown {
+  totalToolCalls: number;
+  batchSearchCalls: number;
+  batchOutlineCalls: number;
+  batchReadCalls: number;
+  batchEditCalls: number;
+  batchCheckCalls: number;
+  readOutlineCalls: number;
+  readOutlineRate: number;
+  nativeReadCalls: number;
+  readOutlineShareOfReads: number;
+  byTool: Record<string, number>;
+}
+
+export interface MetricDispersion {
+  count: number;
+  mean: number;
+  median: number;
+  min: number;
+  max: number;
+  stddev: number;
+}
+
 export interface ArmRunMetrics {
+  repeatIndex: number;
   passed: boolean;
   numTurns: number;
   durationMs: number;
@@ -38,48 +64,92 @@ export interface ArmRunMetrics {
   inputTokens: number;
   outputTokens: number;
   cacheReadInputTokens: number;
+  toolCalls: ToolCallBreakdown;
+}
+
+export interface ArmAggregateMetrics {
+  passed: number;
+  repeats: number;
+  passRate: number;
+  turns: MetricDispersion;
+  durationMs: MetricDispersion;
+  totalCostUsd: MetricDispersion;
+  inputTokens: MetricDispersion;
+  outputTokens: MetricDispersion;
+  cacheReadInputTokens: MetricDispersion;
+  toolCalls: ToolCallBreakdown;
+  runs: ArmRunMetrics[];
 }
 
 export interface PairedTaskResult {
   taskId: BenchmarkTaskId;
-  control: ArmRunMetrics;
-  turnless: ArmRunMetrics;
+  baseline: ArmAggregateMetrics;
+  candidate: ArmAggregateMetrics;
   delta: {
-    turnsSaved: number;
+    turnsSavedMean: number;
     turnsSavedPct: number;
-    durationSavedMs: number;
-    costSavedUsd: number;
+    durationSavedMsMean: number;
+    costSavedUsdMean: number;
+    cacheReadDeltaMean: number;
+    readOutlineRateDelta: number;
   };
+}
+
+export interface RepeatTotals {
+  repeatIndex: number;
+  baselinePassed: number;
+  candidatePassed: number;
+  baselineTurns: number;
+  candidateTurns: number;
+  baselineDurationMs: number;
+  candidateDurationMs: number;
+  baselineCostUsd: number;
+  candidateCostUsd: number;
+  baselineCacheReadInputTokens: number;
+  candidateCacheReadInputTokens: number;
+  baselineReadOutlineCalls: number;
+  candidateReadOutlineCalls: number;
+  baselineTotalToolCalls: number;
+  candidateTotalToolCalls: number;
 }
 
 export interface LiveAbReport {
   schemaVersion: number;
   generatedAt: string;
+  host: LiveBenchmarkHost;
+  comparisonMode: LiveComparisonMode;
+  claudeMode: boolean;
+  repeats: number;
   tasksRun: number;
+  armLabels: {
+    baseline: string;
+    candidate: string;
+  };
   summary: {
-    controlPassed: number;
-    turnlessPassed: number;
-    totalControlTurns: number;
-    totalTurnlessTurns: number;
-    turnsSaved: number;
+    totalRunsPerArm: number;
+    baselinePassed: number;
+    candidatePassed: number;
+    baselinePassRate: number;
+    candidatePassRate: number;
+    baselineTurns: MetricDispersion;
+    candidateTurns: MetricDispersion;
+    turnsSavedMean: number;
     turnsSavedPct: number;
-    totalControlDurationMs: number;
-    totalTurnlessDurationMs: number;
-    durationSavedMs: number;
-    totalControlCostUsd: number;
-    totalTurnlessCostUsd: number;
-    costSavedUsd: number;
+    baselineDurationMs: MetricDispersion;
+    candidateDurationMs: MetricDispersion;
+    durationSavedMsMean: number;
+    baselineCostUsd: MetricDispersion;
+    candidateCostUsd: MetricDispersion;
+    totalSpendUsd: number;
+    costSavedUsdMean: number;
     costSavedPct: number;
-    totalControlTokens: {
-      inputTokens: number;
-      outputTokens: number;
-      cacheReadInputTokens: number;
-    };
-    totalTurnlessTokens: {
-      inputTokens: number;
-      outputTokens: number;
-      cacheReadInputTokens: number;
-    };
+    baselineCacheReadInputTokens: MetricDispersion;
+    candidateCacheReadInputTokens: MetricDispersion;
+    cacheReadDeltaMean: number;
+    baselineToolCalls: ToolCallBreakdown;
+    candidateToolCalls: ToolCallBreakdown;
+    readOutlineRateDelta: number;
+    repeatTotals: RepeatTotals[];
   };
   tasks: PairedTaskResult[];
 }
@@ -93,6 +163,7 @@ export interface ParsedClaudeJson {
   inputTokens: number;
   outputTokens: number;
   cacheReadInputTokens: number;
+  toolCallCounts: Record<string, number>;
 }
 
 export const TURN_ROUTING_INSTRUCTIONS = [
@@ -107,6 +178,58 @@ export const TURN_ROUTING_INSTRUCTIONS = [
 ].join('\n');
 
 export type LiveBenchmarkHost = 'claude' | 'codex';
+
+export const DEFAULT_LIVE_AB_REPEATS = 3;
+
+export function buildMcpConfigPayload(options: {
+  host: LiveBenchmarkHost;
+  serverEntryPath?: string;
+  claudeMode?: boolean;
+  extraServerArgs?: readonly string[];
+}): { mcpServers: Record<string, { command: string; args: string[] }> } {
+  if (!options.serverEntryPath) {
+    return { mcpServers: {} };
+  }
+  const useClaudeFlag = options.claudeMode ?? options.host === 'claude';
+  const args = [options.serverEntryPath];
+  if (useClaudeFlag) {
+    args.push('--claude');
+  }
+  for (const extra of options.extraServerArgs ?? []) {
+    if (extra && !args.includes(extra)) {
+      args.push(extra);
+    }
+  }
+  return {
+    mcpServers: {
+      turnless: {
+        command: 'node',
+        args,
+      },
+    },
+  };
+}
+
+export function buildArmSystemPrompt(options: {
+  comparisonMode: LiveComparisonMode;
+  arm: 'baseline' | 'candidate';
+  repoDir: string;
+  includeRoutingInstructions?: boolean;
+}): string | undefined {
+  if (options.comparisonMode === 'control-vs-turnless') {
+    if (options.arm === 'baseline') {
+      return undefined;
+    }
+    const snapshot = buildWorkspaceSnapshot(options.repoDir);
+    return options.includeRoutingInstructions === false
+      ? snapshot
+      : `${TURN_ROUTING_INSTRUCTIONS}\n\n${snapshot}`;
+  }
+  const snapshot = buildWorkspaceSnapshot(options.repoDir);
+  return options.includeRoutingInstructions === true
+    ? `${TURN_ROUTING_INSTRUCTIONS}\n\n${snapshot}`
+    : snapshot;
+}
 
 export function buildLiveArmCommand(options: {
   host: LiveBenchmarkHost;
@@ -135,7 +258,8 @@ export function buildLiveArmCommand(options: {
     '-p',
     options.prompt,
     '--output-format',
-    'json',
+    'stream-json',
+    '--verbose',
     '--no-session-persistence',
     '--permission-mode',
     'bypassPermissions',
@@ -153,8 +277,90 @@ function roundOneDecimal(value: number): number {
   return Math.round(value * 10) / 10;
 }
 
+function roundFourDecimals(value: number): number {
+  return Math.round(value * 10_000) / 10_000;
+}
+
 function roundSixDecimals(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+export function computeDispersion(
+  values: readonly number[],
+  roundFn: (v: number) => number = roundSixDecimals,
+): MetricDispersion {
+  const count = values.length;
+  if (count === 0) {
+    return { count: 0, mean: 0, median: 0, min: 0, max: 0, stddev: 0 };
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  const mean = sum / count;
+  const mid = Math.floor(count / 2);
+  const median = count % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+  const variance = count > 1
+    ? sorted.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (count - 1)
+    : 0;
+  return {
+    count,
+    mean: roundFn(mean),
+    median: roundFn(median),
+    min: roundFn(sorted[0]!),
+    max: roundFn(sorted[count - 1]!),
+    stddev: roundFn(Math.sqrt(variance)),
+  };
+}
+
+function matchesTurnlessTool(toolName: string, shortName: string): boolean {
+  return toolName === shortName || toolName.endsWith(`__${shortName}`);
+}
+
+export function summarizeToolCalls(counts: Readonly<Record<string, number>>): ToolCallBreakdown {
+  const sortedEntries = Object.entries(counts)
+    .filter(([, n]) => Number.isFinite(n) && n > 0)
+    .sort(([a], [b]) => a.localeCompare(b));
+  const byTool = Object.fromEntries(sortedEntries);
+  const totalToolCalls = sortedEntries.reduce((acc, [, n]) => acc + n, 0);
+  const countMatching = (shortName: string): number =>
+    sortedEntries.reduce((acc, [name, n]) => (matchesTurnlessTool(name, shortName) ? acc + n : acc), 0);
+
+  const batchSearchCalls = countMatching('batch_search');
+  const batchOutlineCalls = countMatching('batch_outline');
+  const batchReadCalls = countMatching('batch_read');
+  const batchEditCalls = countMatching('batch_edit');
+  const batchCheckCalls = countMatching('batch_check');
+  const readOutlineCalls = batchReadCalls + batchOutlineCalls;
+  const nativeReadCalls = sortedEntries.reduce(
+    (acc, [name, n]) => (name.toLowerCase() === 'read' ? acc + n : acc),
+    0,
+  );
+  const readOpsTotal = readOutlineCalls + nativeReadCalls;
+
+  return {
+    totalToolCalls,
+    batchSearchCalls,
+    batchOutlineCalls,
+    batchReadCalls,
+    batchEditCalls,
+    batchCheckCalls,
+    readOutlineCalls,
+    readOutlineRate: totalToolCalls > 0 ? roundFourDecimals(readOutlineCalls / totalToolCalls) : 0,
+    nativeReadCalls,
+    readOutlineShareOfReads: readOpsTotal > 0 ? roundFourDecimals(readOutlineCalls / readOpsTotal) : 0,
+    byTool,
+  };
+}
+
+export function mergeToolCallCounts(countsList: readonly Readonly<Record<string, number>>[]): Record<string, number> {
+  const merged: Record<string, number> = {};
+  for (const counts of countsList) {
+    for (const [name, count] of Object.entries(counts)) {
+      if (Number.isFinite(count) && count > 0) {
+        merged[name] = (merged[name] ?? 0) + count;
+      }
+    }
+  }
+  return merged;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -436,47 +642,84 @@ export function buildLiveAbTasks(): LiveTaskSpec[] {
   ];
 }
 
+function emptyParsedHostOutput(isError: boolean): ParsedClaudeJson {
+  return {
+    resultText: '',
+    isError,
+    numTurns: 0,
+    durationMs: 0,
+    totalCostUsd: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadInputTokens: 0,
+    toolCallCounts: {},
+  };
+}
+
+function collectClaudeToolUsesFromEvents(events: readonly Record<string, unknown>[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  const seenIds = new Set<string>();
+  for (const event of events) {
+    const message = asRecord(event.message);
+    const role = typeof message.role === 'string' ? message.role : typeof event.role === 'string' ? event.role : '';
+    if (event.type !== 'assistant' && role !== 'assistant') {
+      continue;
+    }
+    const content = Array.isArray(message.content)
+      ? message.content
+      : Array.isArray(event.content)
+        ? event.content
+        : [];
+    for (const block of content) {
+      const rec = asRecord(block);
+      if (rec.type !== 'tool_use' || typeof rec.name !== 'string' || !rec.name.trim()) {
+        continue;
+      }
+      const id = typeof rec.id === 'string' ? rec.id : '';
+      if (id) {
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+      }
+      const name = rec.name.trim();
+      counts[name] = (counts[name] ?? 0) + 1;
+    }
+  }
+  return counts;
+}
+
 export function parseClaudeJsonOutput(stdout: string): ParsedClaudeJson {
   const trimmed = stdout.trim();
   if (!trimmed) {
-    return {
-      resultText: '',
-      isError: true,
-      numTurns: 0,
-      durationMs: 0,
-      totalCostUsd: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadInputTokens: 0,
-    };
+    return emptyParsedHostOutput(true);
   }
 
-  let parsed: unknown;
+  let events: Record<string, unknown>[] = [];
+  let target: Record<string, unknown> | null = null;
+
   try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    const lines = trimmed.split(/\r?\n/).filter(Boolean);
-    const lastLine = lines[lines.length - 1] ?? '{}';
-    try {
-      parsed = JSON.parse(lastLine);
-    } catch {
-      return {
-        resultText: '',
-        isError: true,
-        numTurns: 0,
-        durationMs: 0,
-        totalCostUsd: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        cacheReadInputTokens: 0,
-      };
+    const parsed: unknown = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      events = parsed.map((item) => asRecord(item));
+      const resultEntry = [...events].reverse().find((item) => item.type === 'result');
+      target = resultEntry ?? events[events.length - 1] ?? {};
+    } else {
+      target = asRecord(parsed);
+      events = [target];
     }
-  }
-
-  let target = asRecord(parsed);
-  if (Array.isArray(parsed)) {
-    const resultEntry = [...parsed].reverse().find((item) => asRecord(item).type === 'result');
-    target = asRecord(resultEntry ?? parsed[parsed.length - 1]);
+  } catch {
+    const lines = trimmed.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    for (const line of lines) {
+      try {
+        events.push(asRecord(JSON.parse(line)));
+      } catch {
+        // Skip non-JSON diagnostic lines in verbose stream-json output
+      }
+    }
+    if (events.length === 0) {
+      return emptyParsedHostOutput(true);
+    }
+    const resultEntry = [...events].reverse().find((item) => item.type === 'result');
+    target = resultEntry ?? events[events.length - 1] ?? {};
   }
 
   const usage = asRecord(target.usage);
@@ -489,22 +732,14 @@ export function parseClaudeJsonOutput(stdout: string): ParsedClaudeJson {
     inputTokens: asNumber(usage.input_tokens),
     outputTokens: asNumber(usage.output_tokens),
     cacheReadInputTokens: asNumber(usage.cache_read_input_tokens),
+    toolCallCounts: collectClaudeToolUsesFromEvents(events),
   };
 }
 
 export function parseCodexJsonlOutput(stdout: string): ParsedClaudeJson {
   const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
   if (lines.length === 0) {
-    return {
-      resultText: '',
-      isError: true,
-      numTurns: 0,
-      durationMs: 0,
-      totalCostUsd: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheReadInputTokens: 0,
-    };
+    return emptyParsedHostOutput(true);
   }
 
   let resultText = '';
@@ -515,22 +750,14 @@ export function parseCodexJsonlOutput(stdout: string): ParsedClaudeJson {
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadInputTokens = 0;
+  const toolCallCounts: Record<string, number> = {};
 
   for (const line of lines) {
     let event: Record<string, unknown>;
     try {
       event = asRecord(JSON.parse(line));
     } catch {
-      return {
-        resultText: '',
-        isError: true,
-        numTurns: 0,
-        durationMs: 0,
-        totalCostUsd: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        cacheReadInputTokens: 0,
-      };
+      return emptyParsedHostOutput(true);
     }
 
     const eventType = typeof event.type === 'string' ? event.type : '';
@@ -543,6 +770,9 @@ export function parseCodexJsonlOutput(stdout: string): ParsedClaudeJson {
       const item = asRecord(event.item);
       if (item.type === 'agent_message' && typeof item.text === 'string' && item.text.trim().length > 0) {
         resultText = item.text;
+      }
+      if ((item.type === 'mcp_tool_call' || item.type === 'command_execution') && typeof item.tool === 'string') {
+        toolCallCounts[item.tool] = (toolCallCounts[item.tool] ?? 0) + 1;
       }
       continue;
     }
@@ -571,6 +801,7 @@ export function parseCodexJsonlOutput(stdout: string): ParsedClaudeJson {
     inputTokens,
     outputTokens,
     cacheReadInputTokens,
+    toolCallCounts,
   };
 }
 
@@ -672,15 +903,156 @@ export function prepareIsolatedCodexHome(options: {
   }
 }
 
+function aggregateArmRuns(runs: readonly ArmRunMetrics[]): ArmAggregateMetrics {
+  const passed = runs.filter((r) => r.passed).length;
+  const repeats = runs.length;
+  return {
+    passed,
+    repeats,
+    passRate: repeats > 0 ? roundFourDecimals(passed / repeats) : 0,
+    turns: computeDispersion(runs.map((r) => r.numTurns), roundOneDecimal),
+    durationMs: computeDispersion(runs.map((r) => r.durationMs), roundOneDecimal),
+    totalCostUsd: computeDispersion(runs.map((r) => r.totalCostUsd), roundSixDecimals),
+    inputTokens: computeDispersion(runs.map((r) => r.inputTokens), roundOneDecimal),
+    outputTokens: computeDispersion(runs.map((r) => r.outputTokens), roundOneDecimal),
+    cacheReadInputTokens: computeDispersion(runs.map((r) => r.cacheReadInputTokens), roundOneDecimal),
+    toolCalls: summarizeToolCalls(mergeToolCallCounts(runs.map((r) => r.toolCalls.byTool))),
+    runs: [...runs],
+  };
+}
+
+export function buildLiveAbReport(options: {
+  host: LiveBenchmarkHost;
+  comparisonMode: LiveComparisonMode;
+  claudeMode: boolean;
+  repeats: number;
+  armLabels: { baseline: string; candidate: string };
+  taskRuns: readonly { taskId: BenchmarkTaskId; baselineRuns: readonly ArmRunMetrics[]; candidateRuns: readonly ArmRunMetrics[] }[];
+}): LiveAbReport {
+  const pairedResults: PairedTaskResult[] = options.taskRuns.map((entry) => {
+    const baseline = aggregateArmRuns(entry.baselineRuns);
+    const candidate = aggregateArmRuns(entry.candidateRuns);
+    const turnsSavedMean = roundOneDecimal(baseline.turns.mean - candidate.turns.mean);
+    const turnsSavedPct = baseline.turns.mean > 0 ? roundOneDecimal((turnsSavedMean / baseline.turns.mean) * 100) : 0;
+    return {
+      taskId: entry.taskId,
+      baseline,
+      candidate,
+      delta: {
+        turnsSavedMean,
+        turnsSavedPct,
+        durationSavedMsMean: roundOneDecimal(baseline.durationMs.mean - candidate.durationMs.mean),
+        costSavedUsdMean: roundSixDecimals(baseline.totalCostUsd.mean - candidate.totalCostUsd.mean),
+        cacheReadDeltaMean: roundOneDecimal(candidate.cacheReadInputTokens.mean - baseline.cacheReadInputTokens.mean),
+        readOutlineRateDelta: roundFourDecimals(candidate.toolCalls.readOutlineRate - baseline.toolCalls.readOutlineRate),
+      },
+    };
+  });
+
+  const repeatTotals: RepeatTotals[] = Array.from({ length: options.repeats }, (_, repeatIndex) => {
+    const baseSlice = options.taskRuns.map((t) => t.baselineRuns[repeatIndex]).filter((r): r is ArmRunMetrics => Boolean(r));
+    const candSlice = options.taskRuns.map((t) => t.candidateRuns[repeatIndex]).filter((r): r is ArmRunMetrics => Boolean(r));
+    return {
+      repeatIndex,
+      baselinePassed: baseSlice.filter((r) => r.passed).length,
+      candidatePassed: candSlice.filter((r) => r.passed).length,
+      baselineTurns: baseSlice.reduce((acc, r) => acc + r.numTurns, 0),
+      candidateTurns: candSlice.reduce((acc, r) => acc + r.numTurns, 0),
+      baselineDurationMs: baseSlice.reduce((acc, r) => acc + r.durationMs, 0),
+      candidateDurationMs: candSlice.reduce((acc, r) => acc + r.durationMs, 0),
+      baselineCostUsd: roundSixDecimals(baseSlice.reduce((acc, r) => acc + r.totalCostUsd, 0)),
+      candidateCostUsd: roundSixDecimals(candSlice.reduce((acc, r) => acc + r.totalCostUsd, 0)),
+      baselineCacheReadInputTokens: baseSlice.reduce((acc, r) => acc + r.cacheReadInputTokens, 0),
+      candidateCacheReadInputTokens: candSlice.reduce((acc, r) => acc + r.cacheReadInputTokens, 0),
+      baselineReadOutlineCalls: baseSlice.reduce((acc, r) => acc + r.toolCalls.readOutlineCalls, 0),
+      candidateReadOutlineCalls: candSlice.reduce((acc, r) => acc + r.toolCalls.readOutlineCalls, 0),
+      baselineTotalToolCalls: baseSlice.reduce((acc, r) => acc + r.toolCalls.totalToolCalls, 0),
+      candidateTotalToolCalls: candSlice.reduce((acc, r) => acc + r.toolCalls.totalToolCalls, 0),
+    };
+  });
+
+  const allBaselineRuns = options.taskRuns.flatMap((t) => t.baselineRuns);
+  const allCandidateRuns = options.taskRuns.flatMap((t) => t.candidateRuns);
+  const totalRunsPerArm = allBaselineRuns.length;
+  const baselinePassed = allBaselineRuns.filter((r) => r.passed).length;
+  const candidatePassed = allCandidateRuns.filter((r) => r.passed).length;
+
+  const baselineTurns = computeDispersion(repeatTotals.map((r) => r.baselineTurns), roundOneDecimal);
+  const candidateTurns = computeDispersion(repeatTotals.map((r) => r.candidateTurns), roundOneDecimal);
+  const turnsSavedMean = roundOneDecimal(baselineTurns.mean - candidateTurns.mean);
+  const baselineDurationMs = computeDispersion(repeatTotals.map((r) => r.baselineDurationMs), roundOneDecimal);
+  const candidateDurationMs = computeDispersion(repeatTotals.map((r) => r.candidateDurationMs), roundOneDecimal);
+  const baselineCostUsd = computeDispersion(repeatTotals.map((r) => r.baselineCostUsd), roundSixDecimals);
+  const candidateCostUsd = computeDispersion(repeatTotals.map((r) => r.candidateCostUsd), roundSixDecimals);
+  const costSavedUsdMean = roundSixDecimals(baselineCostUsd.mean - candidateCostUsd.mean);
+  const totalSpendUsd = roundSixDecimals(
+    repeatTotals.reduce((acc, r) => acc + r.baselineCostUsd + r.candidateCostUsd, 0),
+  );
+  const baselineCacheReadInputTokens = computeDispersion(
+    repeatTotals.map((r) => r.baselineCacheReadInputTokens),
+    roundOneDecimal,
+  );
+  const candidateCacheReadInputTokens = computeDispersion(
+    repeatTotals.map((r) => r.candidateCacheReadInputTokens),
+    roundOneDecimal,
+  );
+  const baselineToolCalls = summarizeToolCalls(mergeToolCallCounts(allBaselineRuns.map((r) => r.toolCalls.byTool)));
+  const candidateToolCalls = summarizeToolCalls(mergeToolCallCounts(allCandidateRuns.map((r) => r.toolCalls.byTool)));
+
+  return {
+    schemaVersion: 2,
+    generatedAt: new Date().toISOString(),
+    host: options.host,
+    comparisonMode: options.comparisonMode,
+    claudeMode: options.claudeMode,
+    repeats: options.repeats,
+    tasksRun: pairedResults.length,
+    armLabels: options.armLabels,
+    summary: {
+      totalRunsPerArm,
+      baselinePassed,
+      candidatePassed,
+      baselinePassRate: totalRunsPerArm > 0 ? roundFourDecimals(baselinePassed / totalRunsPerArm) : 0,
+      candidatePassRate: totalRunsPerArm > 0 ? roundFourDecimals(candidatePassed / totalRunsPerArm) : 0,
+      baselineTurns,
+      candidateTurns,
+      turnsSavedMean,
+      turnsSavedPct: baselineTurns.mean > 0 ? roundOneDecimal((turnsSavedMean / baselineTurns.mean) * 100) : 0,
+      baselineDurationMs,
+      candidateDurationMs,
+      durationSavedMsMean: roundOneDecimal(baselineDurationMs.mean - candidateDurationMs.mean),
+      baselineCostUsd,
+      candidateCostUsd,
+      totalSpendUsd,
+      costSavedUsdMean,
+      costSavedPct: baselineCostUsd.mean > 0 ? roundOneDecimal((costSavedUsdMean / baselineCostUsd.mean) * 100) : 0,
+      baselineCacheReadInputTokens,
+      candidateCacheReadInputTokens,
+      cacheReadDeltaMean: roundOneDecimal(candidateCacheReadInputTokens.mean - baselineCacheReadInputTokens.mean),
+      baselineToolCalls,
+      candidateToolCalls,
+      readOutlineRateDelta: roundFourDecimals(candidateToolCalls.readOutlineRate - baselineToolCalls.readOutlineRate),
+      repeatTotals,
+    },
+    tasks: pairedResults,
+  };
+}
+
 async function runSingleArm(options: {
   host: LiveBenchmarkHost;
-  arm: 'control' | 'turnless';
+  comparisonMode: LiveComparisonMode;
+  arm: 'baseline' | 'candidate';
+  repeatIndex: number;
   task: LiveTaskSpec;
-  serverEntryPath: string;
+  serverEntryPath?: string;
+  claudeMode: boolean;
+  includeRoutingInstructions?: boolean;
   timeoutMs: number;
   toolEnv: NodeJS.ProcessEnv;
 }): Promise<ArmRunMetrics> {
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), `turnless-ab-${options.task.id}-${options.arm}-`));
+  const tempRoot = fs.mkdtempSync(
+    path.join(os.tmpdir(), `turnless-ab-${options.task.id}-${options.arm}-r${options.repeatIndex}-`),
+  );
   const repoDir = path.join(tempRoot, 'repo');
   const mcpConfigPath = path.join(tempRoot, `mcp-${options.arm}.json`);
 
@@ -688,18 +1060,11 @@ async function runSingleArm(options: {
     createFixtureRepo(repoDir, { initGit: true });
     options.task.setup(repoDir);
 
-    const mcpPayload =
-      options.arm === 'turnless'
-        ? {
-            mcpServers: {
-              turnless: {
-                command: 'node',
-                args: [options.serverEntryPath],
-              },
-            },
-          }
-        : { mcpServers: {} };
-
+    const mcpPayload = buildMcpConfigPayload({
+      host: options.host,
+      serverEntryPath: options.serverEntryPath,
+      claudeMode: options.claudeMode,
+    });
     fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpPayload), 'utf8');
 
     const armEnv = { ...options.toolEnv };
@@ -708,14 +1073,17 @@ async function runSingleArm(options: {
       prepareIsolatedCodexHome({
         sourceCodexHome: options.toolEnv.CODEX_HOME,
         targetCodexHome: codexHome,
-        serverEntryPath: options.arm === 'turnless' ? options.serverEntryPath : undefined,
+        serverEntryPath: options.serverEntryPath,
       });
       armEnv.CODEX_HOME = codexHome;
     }
 
-    const systemPrompt = options.arm === 'turnless'
-      ? `${TURN_ROUTING_INSTRUCTIONS}\n\n${buildWorkspaceSnapshot(repoDir)}`
-      : undefined;
+    const systemPrompt = buildArmSystemPrompt({
+      comparisonMode: options.comparisonMode,
+      arm: options.arm,
+      repoDir,
+      includeRoutingInstructions: options.includeRoutingInstructions,
+    });
 
     const cmdSpec = buildLiveArmCommand({
       host: options.host,
@@ -734,6 +1102,7 @@ async function runSingleArm(options: {
         : { passed: false, reason: `${options.host} invocation failed` };
 
     return {
+      repeatIndex: options.repeatIndex,
       passed: validation.passed,
       numTurns: parsed.numTurns,
       durationMs: parsed.durationMs > 0 ? parsed.durationMs : wallMs,
@@ -741,6 +1110,7 @@ async function runSingleArm(options: {
       inputTokens: parsed.inputTokens,
       outputTokens: parsed.outputTokens,
       cacheReadInputTokens: parsed.cacheReadInputTokens,
+      toolCalls: summarizeToolCalls(parsed.toolCallCounts),
     };
   } finally {
     try {
@@ -755,127 +1125,145 @@ export async function runLiveAb(options: {
   host?: LiveBenchmarkHost;
   taskFilter?: readonly string[];
   serverEntryPath?: string;
+  baselineServerEntryPath?: string;
+  candidateServerEntryPath?: string;
+  claudeMode?: boolean;
+  includeRoutingInstructions?: boolean;
+  repeats?: number;
+  maxBudgetUsd?: number;
   timeoutMs?: number;
 } = {}): Promise<LiveAbReport> {
   const host: LiveBenchmarkHost = options.host ?? 'claude';
-  const serverEntryPath = path.resolve(options.serverEntryPath ?? resolveDefaultServerEntry());
-  if (!fs.existsSync(serverEntryPath)) {
-    throw new Error('Built server entrypoint missing; run npm run build before live-ab');
+  const claudeMode = options.claudeMode ?? host === 'claude';
+  const comparisonMode: LiveComparisonMode = options.baselineServerEntryPath ? 'ab-servers' : 'control-vs-turnless';
+  const candidateServerEntryPath = path.resolve(
+    options.candidateServerEntryPath ?? options.serverEntryPath ?? resolveDefaultServerEntry(),
+  );
+  if (!fs.existsSync(candidateServerEntryPath)) {
+    throw new Error('Built candidate server entrypoint missing; run npm run build before live-ab');
   }
 
+  const baselineServerEntryPath = options.baselineServerEntryPath
+    ? path.resolve(options.baselineServerEntryPath)
+    : undefined;
+  if (baselineServerEntryPath && !fs.existsSync(baselineServerEntryPath)) {
+    throw new Error('Baseline server entrypoint missing');
+  }
+
+  const repeats = Math.max(1, Math.floor(options.repeats ?? DEFAULT_LIVE_AB_REPEATS));
   const timeoutMs = options.timeoutMs ?? 180_000;
   const toolEnv = buildToolEnv();
   const allTasks = buildLiveAbTasks();
   const filterSet = options.taskFilter && options.taskFilter.length > 0 ? new Set(options.taskFilter) : null;
   const tasks = filterSet ? allTasks.filter((t) => filterSet.has(t.id)) : allTasks;
 
-  const pairedResults: PairedTaskResult[] = [];
-  for (const task of tasks) {
-    const control = await runSingleArm({
-      host,
-      arm: 'control',
-      task,
-      serverEntryPath,
-      timeoutMs,
-      toolEnv,
-    });
-    const turnless = await runSingleArm({
-      host,
-      arm: 'turnless',
-      task,
-      serverEntryPath,
-      timeoutMs,
-      toolEnv,
-    });
+  const armLabels = comparisonMode === 'ab-servers'
+    ? { baseline: 'baseline-claude', candidate: 'candidate-claude' }
+    : { baseline: 'control', candidate: claudeMode ? 'turnless-claude' : 'turnless' };
 
-    const turnsSaved = control.numTurns - turnless.numTurns;
-    const turnsSavedPct = control.numTurns > 0 ? roundOneDecimal((turnsSaved / control.numTurns) * 100) : 0;
+  const taskRunsMap = new Map<BenchmarkTaskId, { baselineRuns: ArmRunMetrics[]; candidateRuns: ArmRunMetrics[] }>(
+    tasks.map((task) => [task.id, { baselineRuns: [], candidateRuns: [] }]),
+  );
 
-    process.stderr.write(
-      `[live-ab] ${task.id}: control(pass=${control.passed},turns=${control.numTurns},ms=${control.durationMs}) ` +
-        `turnless(pass=${turnless.passed},turns=${turnless.numTurns},ms=${turnless.durationMs})\n`,
-    );
+  let spentUsd = 0;
+  let completedRepeats = 0;
 
-    pairedResults.push({
-      taskId: task.id,
-      control,
-      turnless,
-      delta: {
-        turnsSaved,
-        turnsSavedPct,
-        durationSavedMs: control.durationMs - turnless.durationMs,
-        costSavedUsd: roundSixDecimals(control.totalCostUsd - turnless.totalCostUsd),
-      },
-    });
+  for (let repeatIndex = 0; repeatIndex < repeats; repeatIndex++) {
+    if (options.maxBudgetUsd !== undefined && spentUsd >= options.maxBudgetUsd) {
+      throw new Error(`Live A/B budget cap reached (${spentUsd.toFixed(2)} >= ${options.maxBudgetUsd.toFixed(2)} USD) before repeat ${repeatIndex + 1}`);
+    }
+
+    // Interleave arm order across repeats to balance cache/load drift
+    const armOrder: readonly ('baseline' | 'candidate')[] = repeatIndex % 2 === 0
+      ? ['baseline', 'candidate']
+      : ['candidate', 'baseline'];
+
+    for (const task of tasks) {
+      const bucket = taskRunsMap.get(task.id)!;
+      const results = new Map<'baseline' | 'candidate', ArmRunMetrics>();
+      for (const arm of armOrder) {
+        if (options.maxBudgetUsd !== undefined && spentUsd >= options.maxBudgetUsd) {
+          throw new Error(`Live A/B budget cap reached (${spentUsd.toFixed(2)} >= ${options.maxBudgetUsd.toFixed(2)} USD) during ${task.id} repeat ${repeatIndex + 1}`);
+        }
+        const metrics = await runSingleArm({
+          host,
+          comparisonMode,
+          arm,
+          repeatIndex,
+          task,
+          serverEntryPath: arm === 'baseline' ? baselineServerEntryPath : candidateServerEntryPath,
+          claudeMode,
+          includeRoutingInstructions: options.includeRoutingInstructions,
+          timeoutMs,
+          toolEnv,
+        });
+        spentUsd += metrics.totalCostUsd;
+        results.set(arm, metrics);
+      }
+
+      const baseMetrics = results.get('baseline')!;
+      const candMetrics = results.get('candidate')!;
+      bucket.baselineRuns.push(baseMetrics);
+      bucket.candidateRuns.push(candMetrics);
+
+      process.stderr.write(
+        `[live-ab r${repeatIndex + 1}/${repeats}] ${task.id}: ` +
+          `${armLabels.baseline}(pass=${baseMetrics.passed},turns=${baseMetrics.numTurns},cost=$${baseMetrics.totalCostUsd.toFixed(3)},ro=${baseMetrics.toolCalls.readOutlineCalls}/${baseMetrics.toolCalls.totalToolCalls}) ` +
+          `${armLabels.candidate}(pass=${candMetrics.passed},turns=${candMetrics.numTurns},cost=$${candMetrics.totalCostUsd.toFixed(3)},ro=${candMetrics.toolCalls.readOutlineCalls}/${candMetrics.toolCalls.totalToolCalls}) ` +
+          `[spent=$${spentUsd.toFixed(2)}]\n`,
+      );
+    }
+    completedRepeats += 1;
   }
 
-  const totalControlTurns = pairedResults.reduce((acc, item) => acc + item.control.numTurns, 0);
-  const totalTurnlessTurns = pairedResults.reduce((acc, item) => acc + item.turnless.numTurns, 0);
-  const turnsSaved = totalControlTurns - totalTurnlessTurns;
-  const totalControlDurationMs = pairedResults.reduce((acc, item) => acc + item.control.durationMs, 0);
-  const totalTurnlessDurationMs = pairedResults.reduce((acc, item) => acc + item.turnless.durationMs, 0);
-  const totalControlCostUsd = roundSixDecimals(
-    pairedResults.reduce((acc, item) => acc + item.control.totalCostUsd, 0),
-  );
-  const totalTurnlessCostUsd = roundSixDecimals(
-    pairedResults.reduce((acc, item) => acc + item.turnless.totalCostUsd, 0),
-  );
-  const costSavedUsd = roundSixDecimals(totalControlCostUsd - totalTurnlessCostUsd);
-
-  return {
-    schemaVersion: 1,
-    generatedAt: new Date().toISOString(),
-    tasksRun: pairedResults.length,
-    summary: {
-      controlPassed: pairedResults.filter((item) => item.control.passed).length,
-      turnlessPassed: pairedResults.filter((item) => item.turnless.passed).length,
-      totalControlTurns,
-      totalTurnlessTurns,
-      turnsSaved,
-      turnsSavedPct: totalControlTurns > 0 ? roundOneDecimal((turnsSaved / totalControlTurns) * 100) : 0,
-      totalControlDurationMs,
-      totalTurnlessDurationMs,
-      durationSavedMs: totalControlDurationMs - totalTurnlessDurationMs,
-      totalControlCostUsd,
-      totalTurnlessCostUsd,
-      costSavedUsd,
-      costSavedPct: totalControlCostUsd > 0 ? roundOneDecimal((costSavedUsd / totalControlCostUsd) * 100) : 0,
-      totalControlTokens: {
-        inputTokens: pairedResults.reduce((acc, item) => acc + item.control.inputTokens, 0),
-        outputTokens: pairedResults.reduce((acc, item) => acc + item.control.outputTokens, 0),
-        cacheReadInputTokens: pairedResults.reduce((acc, item) => acc + item.control.cacheReadInputTokens, 0),
-      },
-      totalTurnlessTokens: {
-        inputTokens: pairedResults.reduce((acc, item) => acc + item.turnless.inputTokens, 0),
-        outputTokens: pairedResults.reduce((acc, item) => acc + item.turnless.outputTokens, 0),
-        cacheReadInputTokens: pairedResults.reduce((acc, item) => acc + item.turnless.cacheReadInputTokens, 0),
-      },
-    },
-    tasks: pairedResults,
-  };
+  return buildLiveAbReport({
+    host,
+    comparisonMode,
+    claudeMode,
+    repeats: completedRepeats,
+    armLabels,
+    taskRuns: tasks.map((task) => ({
+      taskId: task.id,
+      ...taskRunsMap.get(task.id)!,
+    })),
+  });
 }
 
-function parseCliArgs(argv: readonly string[]): {
+export interface LiveAbCliOptions {
   host: LiveBenchmarkHost;
   outPath?: string;
   tasks?: string[];
   timeoutMs?: number;
   serverEntryPath?: string;
+  baselineServerEntryPath?: string;
+  candidateServerEntryPath?: string;
+  claudeMode?: boolean;
+  includeRoutingInstructions?: boolean;
+  repeats: number;
+  maxBudgetUsd?: number;
   dryRun: boolean;
-} {
+}
+
+export function parseLiveAbCliArgs(argv: readonly string[]): LiveAbCliOptions {
   let host: LiveBenchmarkHost = 'claude';
   let outPath: string | undefined;
   let tasks: string[] | undefined;
   let timeoutMs: number | undefined;
   let serverEntryPath: string | undefined;
+  let baselineServerEntryPath: string | undefined;
+  let candidateServerEntryPath: string | undefined;
+  let claudeMode: boolean | undefined;
+  let includeRoutingInstructions: boolean | undefined;
+  let repeats = DEFAULT_LIVE_AB_REPEATS;
+  let maxBudgetUsd: number | undefined;
   let dryRun = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
-    if (arg === '--host' && argv[i + 1]) {
-      const rawHost = argv[i + 1]!;
+    if (arg === '--host') {
+      const rawHost = argv[i + 1];
       if (rawHost !== 'claude' && rawHost !== 'codex') {
-        throw new Error(`Invalid --host (${rawHost}); expected claude | codex`);
+        throw new Error(`Invalid --host (${String(rawHost)}); expected claude | codex`);
       }
       host = rawHost;
       i += 1;
@@ -904,22 +1292,85 @@ function parseCliArgs(argv: readonly string[]): {
       i += 1;
       continue;
     }
+    if (arg === '--baseline-server' && argv[i + 1]) {
+      baselineServerEntryPath = argv[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (arg === '--candidate-server' && argv[i + 1]) {
+      candidateServerEntryPath = argv[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (arg === '--repeats') {
+      const parsed = Number(argv[i + 1]);
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        throw new Error(`Invalid --repeats (${String(argv[i + 1])}); expected positive integer`);
+      }
+      repeats = parsed;
+      i += 1;
+      continue;
+    }
+    if (arg === '--max-budget-usd') {
+      const parsed = Number(argv[i + 1]);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error(`Invalid --max-budget-usd (${String(argv[i + 1])}); expected positive number`);
+      }
+      maxBudgetUsd = parsed;
+      i += 1;
+      continue;
+    }
+    if (arg === '--claude') {
+      claudeMode = true;
+      continue;
+    }
+    if (arg === '--no-claude') {
+      claudeMode = false;
+      continue;
+    }
+    if (arg === '--include-routing-prompt') {
+      includeRoutingInstructions = true;
+      continue;
+    }
+    if (arg === '--no-routing-prompt') {
+      includeRoutingInstructions = false;
+      continue;
+    }
     if (arg === '--dry-run') {
       dryRun = true;
     }
   }
 
-  return { host, outPath, tasks, timeoutMs, serverEntryPath, dryRun };
+  return {
+    host,
+    outPath,
+    tasks,
+    timeoutMs,
+    serverEntryPath,
+    baselineServerEntryPath,
+    candidateServerEntryPath,
+    claudeMode,
+    includeRoutingInstructions,
+    repeats,
+    maxBudgetUsd,
+    dryRun,
+  };
 }
 
 export async function runLiveAbCli(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
-  const opts = parseCliArgs(argv);
+  const opts = parseLiveAbCliArgs(argv);
+  const comparisonMode: LiveComparisonMode = opts.baselineServerEntryPath ? 'ab-servers' : 'control-vs-turnless';
+  const effectiveClaudeMode = opts.claudeMode ?? opts.host === 'claude';
+
   if (opts.dryRun) {
     const dryPayload = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       mode: 'dry-run',
       host: opts.host,
-      taskIds: [...BENCHMARK_TASK_IDS],
+      comparisonMode,
+      claudeMode: effectiveClaudeMode,
+      repeats: opts.repeats,
+      taskIds: opts.tasks && opts.tasks.length > 0 ? opts.tasks : [...BENCHMARK_TASK_IDS],
     };
     const text = `${JSON.stringify(dryPayload, null, 2)}\n`;
     assertSanitizedReport(text);
@@ -931,6 +1382,12 @@ export async function runLiveAbCli(argv: readonly string[] = process.argv.slice(
     host: opts.host,
     taskFilter: opts.tasks,
     serverEntryPath: opts.serverEntryPath,
+    baselineServerEntryPath: opts.baselineServerEntryPath,
+    candidateServerEntryPath: opts.candidateServerEntryPath,
+    claudeMode: effectiveClaudeMode,
+    includeRoutingInstructions: opts.includeRoutingInstructions,
+    repeats: opts.repeats,
+    maxBudgetUsd: opts.maxBudgetUsd,
     timeoutMs: opts.timeoutMs,
   });
 
@@ -943,9 +1400,10 @@ export async function runLiveAbCli(argv: readonly string[] = process.argv.slice(
     fs.writeFileSync(resolvedOut, jsonText, 'utf8');
     const s = report.summary;
     process.stdout.write(
-      `Live A/B complete: tasks=${report.tasksRun}, controlPass=${s.controlPassed}, ` +
-        `turnlessPass=${s.turnlessPassed}, turnsSaved=${s.turnsSaved} (${s.turnsSavedPct}%), ` +
-        `costSavedUsd=${s.costSavedUsd}\n`,
+      `Live A/B complete (${report.comparisonMode}, repeats=${report.repeats}, claudeMode=${report.claudeMode}): ` +
+        `tasks=${report.tasksRun}, basePass=${s.baselinePassed}/${s.totalRunsPerArm}, ` +
+        `candPass=${s.candidatePassed}/${s.totalRunsPerArm}, turnsSavedMean=${s.turnsSavedMean} (${s.turnsSavedPct}%), ` +
+        `costSavedMean=$${s.costSavedUsdMean}, readOutlineRate=${s.baselineToolCalls.readOutlineRate}->${s.candidateToolCalls.readOutlineRate}\n`,
     );
     return;
   }

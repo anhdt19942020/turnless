@@ -583,4 +583,200 @@ describe('live-ab helpers', () => {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   });
+
+  it('wires --claude on MCP config, parses stream-json tool calls, supports dual-server args, and aggregates repeat dispersion', () => {
+    const claudeMcp = liveAbMod.buildMcpConfigPayload({
+      host: 'claude',
+      serverEntryPath: '/opt/turnless/server.mjs',
+    });
+    assert.deepEqual(claudeMcp.mcpServers.turnless, {
+      command: 'node',
+      args: ['/opt/turnless/server.mjs', '--claude'],
+    });
+
+    const claudeOptOutMcp = liveAbMod.buildMcpConfigPayload({
+      host: 'claude',
+      serverEntryPath: '/opt/turnless/server.mjs',
+      claudeMode: false,
+    });
+    assert.deepEqual(claudeOptOutMcp.mcpServers.turnless.args, ['/opt/turnless/server.mjs']);
+
+    const codexMcp = liveAbMod.buildMcpConfigPayload({
+      host: 'codex',
+      serverEntryPath: '/opt/turnless/server.mjs',
+    });
+    assert.deepEqual(codexMcp.mcpServers.turnless.args, ['/opt/turnless/server.mjs']);
+
+    assert.deepEqual(liveAbMod.buildMcpConfigPayload({ host: 'claude' }), { mcpServers: {} });
+
+    const claudeCmd = liveAbMod.buildLiveArmCommand({
+      host: 'claude',
+      prompt: 'audit symbols',
+      mcpConfigPath: '/tmp/mcp.json',
+      systemPrompt: 'snapshot',
+    });
+    const outFmtIdx = claudeCmd.args.indexOf('--output-format');
+    assert.equal(claudeCmd.args[outFmtIdx + 1], 'stream-json');
+    assert.ok(claudeCmd.args.includes('--verbose'));
+
+    const streamStdout = [
+      JSON.stringify({ type: 'system', subtype: 'init' }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'm1',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'tu1', name: 'mcp__turnless__batch_outline', input: {} },
+            { type: 'tool_use', id: 'tu2', name: 'mcp__turnless__batch_read', input: {} },
+          ],
+        },
+      }),
+      // Duplicate id tu2 should not be double-counted
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'm1',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'tu2', name: 'mcp__turnless__batch_read', input: {} },
+            { type: 'tool_use', id: 'tu3', name: 'Read', input: {} },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        num_turns: 4,
+        duration_ms: 9100,
+        total_cost_usd: 1.25,
+        result: 'done',
+        usage: { input_tokens: 100, output_tokens: 450, cache_read_input_tokens: 185000 },
+      }),
+    ].join('\n');
+
+    const parsedStream = liveAbMod.parseClaudeJsonOutput(streamStdout);
+    assert.equal(parsedStream.resultText, 'done');
+    assert.equal(parsedStream.numTurns, 4);
+    assert.equal(parsedStream.totalCostUsd, 1.25);
+    assert.equal(parsedStream.cacheReadInputTokens, 185000);
+    assert.deepEqual(parsedStream.toolCallCounts, {
+      mcp__turnless__batch_outline: 1,
+      mcp__turnless__batch_read: 1,
+      Read: 1,
+    });
+
+    const parsedCli = liveAbMod.parseLiveAbCliArgs([
+      '--baseline-server',
+      'base.mjs',
+      '--candidate-server',
+      'cand.mjs',
+      '--claude',
+      '--repeats',
+      '3',
+      '--max-budget-usd',
+      '48',
+      '--tasks',
+      't1-symbol-audit,t4-multi-check-triage',
+    ]);
+    assert.equal(parsedCli.baselineServerEntryPath, 'base.mjs');
+    assert.equal(parsedCli.candidateServerEntryPath, 'cand.mjs');
+    assert.equal(parsedCli.claudeMode, true);
+    assert.equal(parsedCli.repeats, 3);
+    assert.equal(parsedCli.maxBudgetUsd, 48);
+    assert.deepEqual(parsedCli.tasks, ['t1-symbol-audit', 't4-multi-check-triage']);
+
+    assert.equal(liveAbMod.parseLiveAbCliArgs([]).repeats, 3);
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--repeats', '0']));
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--max-budget-usd', '-5']));
+
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-prompt-test-'));
+    try {
+      fixtureMod.createFixtureRepo(tmpRepo, { initGit: false });
+      const abBasePrompt = liveAbMod.buildArmSystemPrompt({
+        comparisonMode: 'ab-servers',
+        arm: 'baseline',
+        repoDir: tmpRepo,
+      });
+      const abCandPrompt = liveAbMod.buildArmSystemPrompt({
+        comparisonMode: 'ab-servers',
+        arm: 'candidate',
+        repoDir: tmpRepo,
+      });
+      assert.equal(abBasePrompt, abCandPrompt);
+      assert.doesNotMatch(abBasePrompt, /Turnless MCP routing rules:/);
+      assert.match(abBasePrompt, /\[turnless workspace snapshot/);
+
+      assert.equal(
+        liveAbMod.buildArmSystemPrompt({ comparisonMode: 'control-vs-turnless', arm: 'baseline', repoDir: tmpRepo }),
+        undefined,
+      );
+      const turnlessPrompt = liveAbMod.buildArmSystemPrompt({
+        comparisonMode: 'control-vs-turnless',
+        arm: 'candidate',
+        repoDir: tmpRepo,
+      });
+      assert.match(turnlessPrompt, /Turnless MCP routing rules:/);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+
+    const disp = liveAbMod.computeDispersion([4, 6, 8]);
+    assert.equal(disp.count, 3);
+    assert.equal(disp.mean, 6);
+    assert.equal(disp.median, 6);
+    assert.equal(disp.min, 4);
+    assert.equal(disp.max, 8);
+    assert.equal(disp.stddev, 2);
+
+    const makeRun = (repeatIndex, numTurns, totalCostUsd, cacheReadInputTokens, counts) => ({
+      repeatIndex,
+      passed: true,
+      numTurns,
+      durationMs: 10000,
+      totalCostUsd,
+      inputTokens: 10,
+      outputTokens: 500,
+      cacheReadInputTokens,
+      toolCalls: liveAbMod.summarizeToolCalls(counts),
+    });
+
+    const report = liveAbMod.buildLiveAbReport({
+      host: 'claude',
+      comparisonMode: 'ab-servers',
+      claudeMode: true,
+      repeats: 3,
+      armLabels: { baseline: 'baseline-claude', candidate: 'candidate-claude' },
+      taskRuns: [
+        {
+          taskId: 't1-symbol-audit',
+          baselineRuns: [
+            makeRun(0, 6, 1.4, 200000, { mcp__turnless__batch_search: 1, Read: 3 }),
+            makeRun(1, 5, 1.3, 190000, { mcp__turnless__batch_search: 1, Read: 3 }),
+            makeRun(2, 7, 1.5, 210000, { mcp__turnless__batch_search: 1, Read: 3 }),
+          ],
+          candidateRuns: [
+            makeRun(0, 4, 1.2, 180000, { mcp__turnless__batch_outline: 1, mcp__turnless__batch_read: 1 }),
+            makeRun(1, 4, 1.2, 180000, { mcp__turnless__batch_outline: 1, mcp__turnless__batch_read: 1 }),
+            makeRun(2, 4, 1.2, 180000, { mcp__turnless__batch_outline: 1, mcp__turnless__batch_read: 1 }),
+          ],
+        },
+      ],
+    });
+
+    assert.equal(report.schemaVersion, 2);
+    assert.equal(report.repeats, 3);
+    assert.equal(report.summary.baselineTurns.mean, 6);
+    assert.equal(report.summary.baselineTurns.stddev, 1);
+    assert.equal(report.summary.candidateTurns.mean, 4);
+    assert.equal(report.summary.costSavedUsdMean, 0.2);
+    assert.equal(report.summary.baselineCacheReadInputTokens.mean, 200000);
+    assert.equal(report.summary.candidateCacheReadInputTokens.mean, 180000);
+    assert.equal(report.summary.baselineToolCalls.readOutlineRate, 0);
+    assert.equal(report.summary.candidateToolCalls.readOutlineRate, 1);
+    assert.equal(report.summary.readOutlineRateDelta, 1);
+    assert.equal(report.summary.repeatTotals.length, 3);
+    assert.doesNotThrow(() => offlineMod.assertSanitizedReport(JSON.stringify(report)));
+  });
 });
