@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileAtomic } from '../core/fs-utils.js';
 
-export const VERSION = '0.2.2';
+export const VERSION = '0.2.3';
 
 export type CanonicalHost =
   | 'claude'
