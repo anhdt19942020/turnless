@@ -2,6 +2,15 @@
 
 All notable changes to `turnless` will be documented in this file.
 
+## [0.2.3] - 2026-12-04
+
+### Fixed
+- **`resolveSafePath`:** Separated lexical workspace-boundary escapes (relative traversal and external absolute paths) from true symlink/junction escapes while preserving 100% containment and symlinked `cwd` aliases; error messages now include `cwdReal` and relative-path guidance without mislabeling external absolute paths as `symlink/junction`.
+
+### Added
+- **Worktree & relative-path guidance:** `buildWorkspaceSnapshot` now emits `Root: <resolvedCwd> (git worktree — use relative paths)` only when `.git` is a file (0 extra bytes for normal repositories); added concise `Relative path` hints to `batch_search`, `batch_outline`, `batch_read`, and `batch_edit` schemas (keeping Claude `tools/list` `< 8,000` bytes) and a `Paths` bullet to routing rules.
+- **Benchmarks:** Improved `offline-analyze` classification for directory-prefixed shell/PowerShell commands and added `--claude` dual-server A/B, repeat dispersion, and stream-json tool metrics to `live-ab`.
+
 ## [0.2.2] - 2026-12-03
 
 ### Added
