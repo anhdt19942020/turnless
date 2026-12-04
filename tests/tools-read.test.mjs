@@ -380,13 +380,27 @@ describe('batch_search tool', () => {
     }
   });
 
-  it('rejects path traversal and caps output via maxChars', async () => {
+  it('rejects path traversal and external absolute paths with boundary hints, and caps output via maxChars', async () => {
+    const wsReal = fs.realpathSync(workspaceDir);
     const traversal = await batchSearchTool.handler(
       { queries: [{ type: 'text', pattern: 'SECRET', path: '../outside' }] },
       workspaceDir,
     );
     assert.equal(traversal.isError, true);
-    assert.match(textOf(traversal), /escapes workspace boundary/i);
+    assert.match(textOf(traversal), /\[error\] Path escapes workspace boundary:/);
+    assert.ok(textOf(traversal).includes(wsReal));
+    assert.match(textOf(traversal), /relative to it/i);
+    assert.doesNotMatch(textOf(traversal), /symlink|junction/i);
+
+    const externalAbs = await batchSearchTool.handler(
+      { queries: [{ type: 'text', pattern: 'SECRET', path: outsideDir }] },
+      workspaceDir,
+    );
+    assert.equal(externalAbs.isError, true);
+    assert.match(textOf(externalAbs), /\[error\] Path escapes workspace boundary:/);
+    assert.ok(textOf(externalAbs).includes(wsReal));
+    assert.match(textOf(externalAbs), /relative to it/i);
+    assert.doesNotMatch(textOf(externalAbs), /symlink|junction/i);
 
     const capped = await batchSearchTool.handler(
       {

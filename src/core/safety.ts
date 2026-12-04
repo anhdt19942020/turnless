@@ -65,6 +65,13 @@ function resolveWithDeepestExistingAncestor(targetPath: string): string {
   return tailSegments.length > 0 ? path.join(realBase, ...tailSegments) : realBase;
 }
 
+function formatBoundaryError(targetPath: string, cwdReal: string, viaSymlink: boolean): string {
+  const detail = viaSymlink
+    ? `Path escapes workspace boundary via symlink/junction: ${targetPath}`
+    : `Path escapes workspace boundary: ${targetPath}`;
+  return `${detail} (workspace is ${cwdReal}; use a path relative to it)`;
+}
+
 /**
  * Resolve a user-supplied path and guarantee it stays within `cwd`,
  * resolving symlinks/junctions on the deepest existing ancestor.
@@ -77,9 +84,10 @@ export function resolveSafePath(cwd: string, targetPath: string): SafePathResult
     return { ok: false, error: 'Path contains null byte' };
   }
 
+  const cwdResolved = path.resolve(cwd);
   let cwdReal: string;
   try {
-    cwdReal = fs.realpathSync(path.resolve(cwd));
+    cwdReal = fs.realpathSync(cwdResolved);
   } catch {
     return { ok: false, error: `Workspace cwd does not exist: ${cwd}` };
   }
@@ -92,7 +100,7 @@ export function resolveSafePath(cwd: string, targetPath: string): SafePathResult
   const lexical = isAbs ? path.resolve(targetPath) : path.resolve(cwdReal, targetPath);
 
   if (!isAbs && !isInsideBoundary(cwdReal, lexical)) {
-    return { ok: false, error: `Path escapes workspace boundary: ${targetPath}` };
+    return { ok: false, error: formatBoundaryError(targetPath, cwdReal, false) };
   }
 
   let resolvedReal: string;
@@ -103,7 +111,8 @@ export function resolveSafePath(cwd: string, targetPath: string): SafePathResult
   }
 
   if (!isInsideBoundary(cwdReal, resolvedReal)) {
-    return { ok: false, error: `Path escapes workspace boundary (or symlink/junction): ${targetPath}` };
+    const wasLexicallyInside = isInsideBoundary(cwdReal, lexical) || isInsideBoundary(cwdResolved, lexical);
+    return { ok: false, error: formatBoundaryError(targetPath, cwdReal, wasLexicallyInside) };
   }
 
   const rel = path.relative(cwdReal, resolvedReal) || '.';

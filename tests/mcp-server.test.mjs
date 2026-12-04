@@ -229,6 +229,44 @@ describe('TurnlessMcpServer handleMessage', () => {
     assert.doesNotMatch(tipLine, /\b(outline|read_ranges|apply_edits|run_checks)\b/);
   });
 
+  it('emits Root hint in snapshot only for linked git worktrees (.git file) and omits it for normal repos', async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-snap-wt-'));
+    const worktreeDir = path.join(tmpBase, 'linked-wt');
+    const normalRepoDir = path.join(tmpBase, 'normal-repo');
+    fs.mkdirSync(worktreeDir, { recursive: true });
+    fs.mkdirSync(path.join(normalRepoDir, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(worktreeDir, '.git'), 'gitdir: /tmp/fake/.git/worktrees/linked-wt\n', 'utf8');
+
+    try {
+      const wtServer = createTurnlessServer(worktreeDir, { snapshotInstructions: true });
+      const wtInit = await captureHandleMessage(wtServer, {
+        jsonrpc: '2.0',
+        id: 23,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26' },
+      });
+      const wtInstr = wtInit[0].result.instructions;
+      assert.match(wtInstr, /\[turnless workspace snapshot: linked-wt\]/);
+      assert.ok(
+        wtInstr.includes(`Root: ${path.resolve(worktreeDir)} (git worktree — use relative paths)`),
+        `Expected worktree Root line in snapshot, got:\n${wtInstr}`,
+      );
+
+      const normalServer = createTurnlessServer(normalRepoDir, { snapshotInstructions: true });
+      const normalInit = await captureHandleMessage(normalServer, {
+        jsonrpc: '2.0',
+        id: 24,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26' },
+      });
+      const normalInstr = normalInit[0].result.instructions;
+      assert.match(normalInstr, /\[turnless workspace snapshot: normal-repo\]/);
+      assert.doesNotMatch(normalInstr, /^Root:/m);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+    }
+  });
+
   it('supports claudeMode routing instructions, batch_search alwaysLoad _meta, and <8000-byte wire payload without changing defaults', async () => {
     const expectedPrefix =
       'For 2+ independent searches, use one `batch_search` call with `queries[]` instead of separate Grep, Glob, or shell searches.';

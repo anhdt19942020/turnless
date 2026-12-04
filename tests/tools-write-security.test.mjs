@@ -66,13 +66,29 @@ describe('resolveSafePath', () => {
     }
   });
 
-  it('rejects parent traversal and external absolute paths', () => {
+  it('rejects parent traversal and external absolute paths with actionable workspace-root hints', async () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-trav-'));
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-out-'));
     try {
-      assert.equal(resolveSafePath(ws, '../escape.txt').ok, false);
+      const wsReal = fs.realpathSync(ws);
+
+      const relEscape = resolveSafePath(ws, '../escape.txt');
+      assert.equal(relEscape.ok, false);
+      assert.match(relEscape.error, /^Path escapes workspace boundary: \.\.\/escape\.txt/);
+      assert.ok(relEscape.error.includes(wsReal));
+      assert.match(relEscape.error, /relative to it/i);
+      assert.doesNotMatch(relEscape.error, /symlink|junction/i);
+
       assert.equal(resolveSafePath(ws, 'nested/../../escape.txt').ok, false);
-      assert.equal(resolveSafePath(ws, path.join(outside, 'secret.txt')).ok, false);
+
+      const extAbsPath = path.join(outside, 'secret.txt');
+      const extAbs = resolveSafePath(ws, extAbsPath);
+      assert.equal(extAbs.ok, false);
+      assert.ok(extAbs.error.startsWith(`Path escapes workspace boundary: ${extAbsPath}`));
+      assert.ok(extAbs.error.includes(wsReal));
+      assert.match(extAbs.error, /relative to it/i);
+      assert.doesNotMatch(extAbs.error, /symlink|junction/i);
+
       assert.equal(resolveSafePath(ws, '').ok, false);
       assert.equal(resolveSafePath(ws, 'bad\0file.txt').ok, false);
       assert.equal(resolveSafePath(path.join(ws, 'missing-root'), 'a.txt').ok, false);
@@ -86,6 +102,7 @@ describe('resolveSafePath', () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-sym-ws-'));
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-sym-out-'));
     try {
+      const wsReal = fs.realpathSync(ws);
       const outsideExisting = path.join(outside, 'existing.txt');
       fs.writeFileSync(outsideExisting, 'secret');
 
@@ -95,14 +112,55 @@ describe('resolveSafePath', () => {
 
       const resExisting = resolveSafePath(ws, 'linked-out/existing.txt');
       assert.equal(resExisting.ok, false);
-      assert.match(resExisting.error, /Symlink\/junction|escapes/i);
+      assert.match(resExisting.error, /^Path escapes workspace boundary via symlink\/junction:/);
+      assert.ok(resExisting.error.includes(wsReal));
+      assert.match(resExisting.error, /relative to it/i);
+
+      const resAbs = resolveSafePath(ws, path.join(ws, 'linked-out', 'existing.txt'));
+      assert.equal(resAbs.ok, false);
+      assert.match(resAbs.error, /^Path escapes workspace boundary via symlink\/junction:/);
+      assert.ok(resAbs.error.includes(wsReal));
 
       const resNonExisting = resolveSafePath(ws, 'linked-out/new-dir/new-file.txt');
       assert.equal(resNonExisting.ok, false);
-      assert.match(resNonExisting.error, /Symlink\/junction|escapes/i);
+      assert.match(resNonExisting.error, /^Path escapes workspace boundary via symlink\/junction:/);
+      assert.ok(resNonExisting.error.includes(wsReal));
     } finally {
       fs.rmSync(ws, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
       fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('allows valid absolute paths when cwd is a symlink/junction alias and still catches escapes', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-alias-'));
+    const wsRealDir = path.join(tmpBase, 'real-ws');
+    const wsAliasDir = path.join(tmpBase, 'alias-ws');
+    const outside = path.join(tmpBase, 'outside');
+    fs.mkdirSync(path.join(wsRealDir, 'src'), { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
+
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    fs.symlinkSync(wsRealDir, wsAliasDir, linkType);
+    const innerLink = path.join(wsRealDir, 'linked-out');
+    fs.symlinkSync(outside, innerLink, linkType);
+
+    try {
+      const wsReal = fs.realpathSync(wsRealDir);
+      const validAliasAbs = resolveSafePath(wsAliasDir, path.join(wsAliasDir, 'src', 'index.ts'));
+      assert.equal(validAliasAbs.ok, true);
+      if (validAliasAbs.ok) {
+        assert.equal(validAliasAbs.relative, 'src/index.ts');
+      }
+
+      const aliasEscape = resolveSafePath(wsAliasDir, path.join(wsAliasDir, 'linked-out', 'secret.txt'));
+      assert.equal(aliasEscape.ok, false);
+      assert.match(aliasEscape.error, /^Path escapes workspace boundary via symlink\/junction:/);
+      assert.ok(aliasEscape.error.includes(wsReal));
+    } finally {
+      try { fs.unlinkSync(innerLink); } catch { /* ignore */ }
+      try { fs.unlinkSync(wsAliasDir); } catch { /* ignore */ }
+      fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
     }
   });
 });

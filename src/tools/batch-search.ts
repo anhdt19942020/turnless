@@ -661,7 +661,7 @@ export const batchSearchTool: McpToolDefinition = {
           properties: {
             type: { type: 'string', enum: ['text', 'regex', 'glob', 'fuzzy', 'git'], description: 'Defaults to "text" if omitted' },
             pattern: { type: 'string' },
-            path: { type: 'string' },
+            path: { type: 'string', description: 'Relative path' },
             glob: { type: 'string' },
             caseSensitive: { type: 'boolean' },
             multiline: { type: 'boolean' },
@@ -675,7 +675,7 @@ export const batchSearchTool: McpToolDefinition = {
       },
       type: { type: 'string', enum: ['text', 'regex', 'glob', 'fuzzy', 'git'], description: 'Single-query shorthand type (defaults to "text")' },
       pattern: { type: 'string', description: 'Single-query shorthand pattern' },
-      path: { type: 'string' },
+      path: { type: 'string', description: 'Relative path' },
       glob: { type: 'string' },
       caseSensitive: { type: 'boolean' },
       multiline: { type: 'boolean' },
