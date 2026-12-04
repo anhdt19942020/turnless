@@ -12,6 +12,7 @@ Use \`turnless\` MCP tools to cut tool turns and token overhead while keeping ou
 - **\`batch_edit\`**: Apply multi-hunk or multi-file edits atomically in one call; pass \`verify\` to run a fast check right after writing.
 - **\`batch_check\`**: Run >=2 independent verification commands (typecheck, lint, tests) concurrently with compact output instead of serial shell calls.
 - **Size caps**: Respect \`maxChars\` / \`maxResults\` defaults. When output is truncated, narrow the query, path, or line range rather than dumping whole files.
+- **Paths**: Prefer workspace-relative paths (e.g. \`src/a.ts\`); absolute paths outside the active workspace/worktree are blocked.
 
 ## Quick Schemas
 

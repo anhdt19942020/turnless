@@ -99,6 +99,14 @@ function collectDepthTwoTree(cwd: string, maxEntries = 40): string[] {
   return out;
 }
 
+function isLinkedGitWorktree(cwd: string): boolean {
+  try {
+    return fs.lstatSync(path.join(cwd, '.git')).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Build a compact read-only workspace snapshot for session-start hooks.
  * Never reads `.env*` files or secrets.
@@ -111,6 +119,9 @@ export function buildWorkspaceSnapshot(cwd: string, opts: SnapshotOptions = {}):
   }
 
   const sections: string[] = [`[turnless workspace snapshot: ${path.basename(resolvedCwd)}]`];
+  if (isLinkedGitWorktree(resolvedCwd)) {
+    sections.push(`Root: ${resolvedCwd} (git worktree — use relative paths)`);
+  }
 
   const manifests = detectManifests(resolvedCwd);
   if (manifests.length > 0) {

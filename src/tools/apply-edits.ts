@@ -453,7 +453,7 @@ export const applyEditsTool: McpToolDefinition = {
         items: {
           type: 'object',
           properties: {
-            path: { type: 'string' },
+            path: { type: 'string', description: 'Relative path' },
             file_path: { type: 'string', description: 'Alias for path' },
             create: { type: 'string' },
             overwrite: { type: 'boolean' },
@@ -465,7 +465,7 @@ export const applyEditsTool: McpToolDefinition = {
           },
         },
       },
-      path: { type: 'string', description: 'Single-file edit shorthand for edits: [{ path, ... }]' },
+      path: { type: 'string', description: 'Relative path shorthand for edits' },
       file_path: { type: 'string', description: 'Alias for single-file path' },
       create: { type: 'string' },
       overwrite: { type: 'boolean' },

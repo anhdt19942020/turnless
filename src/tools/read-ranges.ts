@@ -396,7 +396,7 @@ export const readRangesTool: McpToolDefinition = {
         items: {
           type: 'object',
           properties: {
-            path: { type: 'string' },
+            path: { type: 'string', description: 'Relative path' },
             ranges: {
               type: 'array',
               minItems: 1,
@@ -426,7 +426,7 @@ export const readRangesTool: McpToolDefinition = {
         description: 'Shorthand specs such as "src/a.ts:1-20,50-80"',
       },
       spec: { type: 'string', description: 'Single spec shorthand such as "src/a.ts:1-20"' },
-      path: { type: 'string', description: 'Single-file path shorthand (pair with ranges, symbols/symbol, or startLine/endLine)' },
+      path: { type: 'string', description: 'Relative path shorthand (with ranges/symbols/startLine)' },
       ranges: {
         type: 'array',
         items: {
