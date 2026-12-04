@@ -303,6 +303,118 @@ describe('offline-analyze', () => {
       assert.throws(() => offlineMod.assertSanitizedReport(JSON.stringify({ actor: username })));
     }
   });
+
+  it('classifies cd/Set-Location prefixed commands and PowerShell tool invocations', () => {
+    const lines = [
+      // Cold-start orientation via PowerShell + cd-prefixed git status (turns 0..1)
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps1',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p1', name: 'PowerShell', input: { command: 'Set-Location "D:/work/my app"; Get-ChildItem' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps2',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p2', name: 'Bash', input: { command: 'cd "D:/work/my app" && git status --short' } },
+          ],
+        },
+      }),
+      // Read-only git search burst with cd /d and quoted git -C path (turns 2..3)
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps3',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p3', name: 'Bash', input: { command: 'cd /d D:\\work\\repo && git diff --stat' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps4',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p4', name: 'PowerShell', input: { command: 'git -C "D:/work/my app" log -n 5 --oneline' } },
+          ],
+        },
+      }),
+      // Edit + cd-prefixed PowerShell verification command (turns 4..5)
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps5',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p5', name: 'Edit', input: { file_path: 'src/a.ts' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps6',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p6', name: 'PowerShell', input: { command: 'Set-Location -Path \'D:/work/my app\'; npm run typecheck' } },
+          ],
+        },
+      }),
+      // Multi-check burst across cd-prefixed Bash and PowerShell (turns 6..7)
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps7',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p7', name: 'Bash', input: { command: 'cd "D:/work/repo" && npm test' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps8',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p8', name: 'PowerShell', input: { command: 'cd D:/work/repo; npm run lint' } },
+          ],
+        },
+      }),
+      // Negative controls: unsafe redirection, bare cd, and mixed non-readonly segment must stay unbatched
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps9',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p9', name: 'Bash', input: { command: 'cd "D:/work/repo" && git status > out.txt' } },
+            { type: 'tool_use', id: 'p10', name: 'Bash', input: { command: 'cd "D:/work/repo"' } },
+            { type: 'tool_use', id: 'p11', name: 'Bash', input: { command: 'cd "D:/work/repo" && rm -rf tmp && git status' } },
+          ],
+        },
+      }),
+    ];
+
+    const res = offlineMod.analyzeClaudeLines(lines);
+    assert.equal(res.totalToolCalls, 11);
+    assert.equal(res.burstBreakdown.coldStartBursts, 1);
+    assert.equal(res.burstBreakdown.searchBursts, 1);
+    assert.equal(res.burstBreakdown.editVerifyBursts, 1);
+    assert.equal(res.burstBreakdown.checkBursts, 1);
+    assert.equal(res.batchableCalls, 8);
+    assert.equal(res.projectedTurnlessCalls, 6);
+    assert.equal(res.callsSaved, 5);
+  });
 });
 
 describe('fixture-repo', () => {
