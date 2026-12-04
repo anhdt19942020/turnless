@@ -536,6 +536,14 @@ describe('live-ab helpers', () => {
         JSON.stringify({ type: 'turn.started' }),
         JSON.stringify({
           type: 'item.completed',
+          item: { id: 'tc1', type: 'mcp_tool_call', tool: ' batch_search ' },
+        }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: { id: 'cmd1', type: 'command_execution', command: 'npm test' },
+        }),
+        JSON.stringify({
+          type: 'item.completed',
           item: { id: 'm1', type: 'agent_message', text: 'codex done' },
         }),
         JSON.stringify({
@@ -550,6 +558,10 @@ describe('live-ab helpers', () => {
     assert.equal(codexParsed.inputTokens, 900);
     assert.equal(codexParsed.cacheReadInputTokens, 300);
     assert.equal(codexParsed.outputTokens, 120);
+    assert.deepEqual(codexParsed.toolCallCounts, {
+      batch_search: 1,
+      command_execution: 1,
+    });
 
     assert.match(liveAbMod.TURN_ROUTING_INSTRUCTIONS, /batch_search/);
     assert.match(liveAbMod.TURN_ROUTING_INSTRUCTIONS, /batch_outline/);
@@ -690,6 +702,29 @@ describe('live-ab helpers', () => {
     assert.equal(liveAbMod.parseLiveAbCliArgs([]).repeats, 3);
     assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--repeats', '0']));
     assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--max-budget-usd', '-5']));
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--baseline-server']));
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--baseline-server', '--candidate-server', 'cand.mjs']));
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--timeout-ms', 'abc']));
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--tasks', 't1']));
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--repeat', '1']));
+
+    // Fail closed when stream-json is truncated without a result event or contains only an error/primitive
+    const truncatedStream = [
+      JSON.stringify({ type: 'system', subtype: 'init' }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'm1',
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'tu1', name: 'mcp__turnless__batch_read', input: {} }],
+        },
+      }),
+    ].join('\n');
+    const parsedTruncated = liveAbMod.parseClaudeJsonOutput(truncatedStream);
+    assert.equal(parsedTruncated.isError, true);
+    assert.deepEqual(parsedTruncated.toolCallCounts, { mcp__turnless__batch_read: 1 });
+    assert.equal(liveAbMod.parseClaudeJsonOutput(JSON.stringify({ type: 'error', message: 'boom' })).isError, true);
+    assert.equal(liveAbMod.parseClaudeJsonOutput(JSON.stringify('ok')).isError, true);
 
     const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-prompt-test-'));
     try {

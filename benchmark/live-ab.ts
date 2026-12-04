@@ -687,6 +687,10 @@ function collectClaudeToolUsesFromEvents(events: readonly Record<string, unknown
   return counts;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 export function parseClaudeJsonOutput(stdout: string): ParsedClaudeJson {
   const trimmed = stdout.trim();
   if (!trimmed) {
@@ -694,23 +698,29 @@ export function parseClaudeJsonOutput(stdout: string): ParsedClaudeJson {
   }
 
   let events: Record<string, unknown>[] = [];
-  let target: Record<string, unknown> | null = null;
+  let isEventStream = false;
+  let singleTarget: Record<string, unknown> | undefined;
 
   try {
     const parsed: unknown = JSON.parse(trimmed);
     if (Array.isArray(parsed)) {
-      events = parsed.map((item) => asRecord(item));
-      const resultEntry = [...events].reverse().find((item) => item.type === 'result');
-      target = resultEntry ?? events[events.length - 1] ?? {};
+      isEventStream = true;
+      events = parsed.filter(isPlainObject);
+    } else if (isPlainObject(parsed)) {
+      singleTarget = parsed;
+      events = [parsed];
     } else {
-      target = asRecord(parsed);
-      events = [target];
+      return emptyParsedHostOutput(true);
     }
   } catch {
+    isEventStream = true;
     const lines = trimmed.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     for (const line of lines) {
       try {
-        events.push(asRecord(JSON.parse(line)));
+        const parsedLine: unknown = JSON.parse(line);
+        if (isPlainObject(parsedLine)) {
+          events.push(parsedLine);
+        }
       } catch {
         // Skip non-JSON diagnostic lines in verbose stream-json output
       }
@@ -718,17 +728,25 @@ export function parseClaudeJsonOutput(stdout: string): ParsedClaudeJson {
     if (events.length === 0) {
       return emptyParsedHostOutput(true);
     }
-    const resultEntry = [...events].reverse().find((item) => item.type === 'result');
-    target = resultEntry ?? events[events.length - 1] ?? {};
   }
 
-  const usage = asRecord(target.usage);
+  const resultEntry = isEventStream
+    ? [...events].reverse().find((item) => item.type === 'result')
+    : singleTarget;
+  const hasUsableResult = Boolean(
+    resultEntry
+      && (resultEntry.type === 'result'
+        || (!isEventStream && (typeof resultEntry.result === 'string' || asNumber(resultEntry.num_turns) > 0))),
+  );
+  const resolvedTarget = resultEntry ?? {};
+  const usage = asRecord(resolvedTarget.usage);
+
   return {
-    resultText: typeof target.result === 'string' ? target.result : '',
-    isError: Boolean(target.is_error),
-    numTurns: asNumber(target.num_turns),
-    durationMs: asNumber(target.duration_ms),
-    totalCostUsd: asNumber(target.total_cost_usd),
+    resultText: typeof resolvedTarget.result === 'string' ? resolvedTarget.result : '',
+    isError: !hasUsableResult || Boolean(resolvedTarget.is_error),
+    numTurns: asNumber(resolvedTarget.num_turns),
+    durationMs: asNumber(resolvedTarget.duration_ms),
+    totalCostUsd: asNumber(resolvedTarget.total_cost_usd),
     inputTokens: asNumber(usage.input_tokens),
     outputTokens: asNumber(usage.output_tokens),
     cacheReadInputTokens: asNumber(usage.cache_read_input_tokens),
@@ -771,8 +789,11 @@ export function parseCodexJsonlOutput(stdout: string): ParsedClaudeJson {
       if (item.type === 'agent_message' && typeof item.text === 'string' && item.text.trim().length > 0) {
         resultText = item.text;
       }
-      if ((item.type === 'mcp_tool_call' || item.type === 'command_execution') && typeof item.tool === 'string') {
-        toolCallCounts[item.tool] = (toolCallCounts[item.tool] ?? 0) + 1;
+      if (item.type === 'mcp_tool_call' && typeof item.tool === 'string' && item.tool.trim().length > 0) {
+        const toolName = item.tool.trim();
+        toolCallCounts[toolName] = (toolCallCounts[toolName] ?? 0) + 1;
+      } else if (item.type === 'command_execution') {
+        toolCallCounts.command_execution = (toolCallCounts.command_execution ?? 0) + 1;
       }
       continue;
     }
@@ -1013,7 +1034,7 @@ export function buildLiveAbReport(options: {
       baselinePassed,
       candidatePassed,
       baselinePassRate: totalRunsPerArm > 0 ? roundFourDecimals(baselinePassed / totalRunsPerArm) : 0,
-      candidatePassRate: totalRunsPerArm > 0 ? roundFourDecimals(candidatePassed / totalRunsPerArm) : 0,
+      candidatePassRate: allCandidateRuns.length > 0 ? roundFourDecimals(candidatePassed / allCandidateRuns.length) : 0,
       baselineTurns,
       candidateTurns,
       turnsSavedMean,
@@ -1158,7 +1179,7 @@ export async function runLiveAb(options: {
   const tasks = filterSet ? allTasks.filter((t) => filterSet.has(t.id)) : allTasks;
 
   const armLabels = comparisonMode === 'ab-servers'
-    ? { baseline: 'baseline-claude', candidate: 'candidate-claude' }
+    ? (claudeMode ? { baseline: 'baseline-claude', candidate: 'candidate-claude' } : { baseline: 'baseline', candidate: 'candidate' })
     : { baseline: 'control', candidate: claudeMode ? 'turnless-claude' : 'turnless' };
 
   const taskRunsMap = new Map<BenchmarkTaskId, { baselineRuns: ArmRunMetrics[]; candidateRuns: ArmRunMetrics[] }>(
@@ -1166,7 +1187,6 @@ export async function runLiveAb(options: {
   );
 
   let spentUsd = 0;
-  let completedRepeats = 0;
 
   for (let repeatIndex = 0; repeatIndex < repeats; repeatIndex++) {
     if (options.maxBudgetUsd !== undefined && spentUsd >= options.maxBudgetUsd) {
@@ -1213,14 +1233,13 @@ export async function runLiveAb(options: {
           `[spent=$${spentUsd.toFixed(2)}]\n`,
       );
     }
-    completedRepeats += 1;
   }
 
   return buildLiveAbReport({
     host,
     comparisonMode,
     claudeMode,
-    repeats: completedRepeats,
+    repeats,
     armLabels,
     taskRuns: tasks.map((task) => ({
       taskId: task.id,
@@ -1228,6 +1247,16 @@ export async function runLiveAb(options: {
     })),
   });
 }
+
+function requireCliArgValue(argv: readonly string[], index: number, flag: string): string {
+  const value = argv[index + 1];
+  if (!value || value.startsWith('--')) {
+    throw new Error(`Missing value for ${flag}`);
+  }
+  return value;
+}
+
+const VALID_BENCHMARK_TASK_IDS: ReadonlySet<string> = new Set(BENCHMARK_TASK_IDS);
 
 export interface LiveAbCliOptions {
   host: LiveBenchmarkHost;
@@ -1261,60 +1290,75 @@ export function parseLiveAbCliArgs(argv: readonly string[]): LiveAbCliOptions {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === '--host') {
-      const rawHost = argv[i + 1];
+      const rawHost = requireCliArgValue(argv, i, '--host');
       if (rawHost !== 'claude' && rawHost !== 'codex') {
-        throw new Error(`Invalid --host (${String(rawHost)}); expected claude | codex`);
+        throw new Error(`Invalid --host (${rawHost}); expected claude | codex`);
       }
       host = rawHost;
       i += 1;
       continue;
     }
-    if (arg === '--out' && argv[i + 1]) {
-      outPath = argv[i + 1]!;
+    if (arg === '--out') {
+      outPath = requireCliArgValue(argv, i, '--out');
       i += 1;
       continue;
     }
-    if (arg === '--tasks' && argv[i + 1]) {
-      tasks = argv[i + 1]!.split(',').map((s) => s.trim()).filter(Boolean);
-      i += 1;
-      continue;
-    }
-    if (arg === '--timeout-ms' && argv[i + 1]) {
-      const parsed = Number(argv[i + 1]);
-      if (Number.isFinite(parsed) && parsed > 0) {
-        timeoutMs = Math.floor(parsed);
+    if (arg === '--tasks') {
+      const rawTasks = requireCliArgValue(argv, i, '--tasks');
+      const parsedTasks = rawTasks.split(',').map((s) => s.trim()).filter(Boolean);
+      if (parsedTasks.length === 0) {
+        throw new Error('Invalid --tasks; expected at least one benchmark task id');
       }
+      const unknownTasks = parsedTasks.filter((id) => !VALID_BENCHMARK_TASK_IDS.has(id));
+      if (unknownTasks.length > 0) {
+        throw new Error(
+          `Unknown --tasks (${unknownTasks.join(', ')}); valid ids: ${BENCHMARK_TASK_IDS.join(', ')}`,
+        );
+      }
+      tasks = parsedTasks;
       i += 1;
       continue;
     }
-    if (arg === '--server' && argv[i + 1]) {
-      serverEntryPath = argv[i + 1]!;
+    if (arg === '--timeout-ms') {
+      const rawTimeout = requireCliArgValue(argv, i, '--timeout-ms');
+      const parsed = Number(rawTimeout);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error(`Invalid --timeout-ms (${rawTimeout}); expected positive number`);
+      }
+      timeoutMs = Math.floor(parsed);
       i += 1;
       continue;
     }
-    if (arg === '--baseline-server' && argv[i + 1]) {
-      baselineServerEntryPath = argv[i + 1]!;
+    if (arg === '--server') {
+      serverEntryPath = requireCliArgValue(argv, i, '--server');
       i += 1;
       continue;
     }
-    if (arg === '--candidate-server' && argv[i + 1]) {
-      candidateServerEntryPath = argv[i + 1]!;
+    if (arg === '--baseline-server') {
+      baselineServerEntryPath = requireCliArgValue(argv, i, '--baseline-server');
+      i += 1;
+      continue;
+    }
+    if (arg === '--candidate-server') {
+      candidateServerEntryPath = requireCliArgValue(argv, i, '--candidate-server');
       i += 1;
       continue;
     }
     if (arg === '--repeats') {
-      const parsed = Number(argv[i + 1]);
+      const rawRepeats = requireCliArgValue(argv, i, '--repeats');
+      const parsed = Number(rawRepeats);
       if (!Number.isInteger(parsed) || parsed < 1) {
-        throw new Error(`Invalid --repeats (${String(argv[i + 1])}); expected positive integer`);
+        throw new Error(`Invalid --repeats (${rawRepeats}); expected positive integer`);
       }
       repeats = parsed;
       i += 1;
       continue;
     }
     if (arg === '--max-budget-usd') {
-      const parsed = Number(argv[i + 1]);
+      const rawBudget = requireCliArgValue(argv, i, '--max-budget-usd');
+      const parsed = Number(rawBudget);
       if (!Number.isFinite(parsed) || parsed <= 0) {
-        throw new Error(`Invalid --max-budget-usd (${String(argv[i + 1])}); expected positive number`);
+        throw new Error(`Invalid --max-budget-usd (${rawBudget}); expected positive number`);
       }
       maxBudgetUsd = parsed;
       i += 1;
@@ -1338,7 +1382,9 @@ export function parseLiveAbCliArgs(argv: readonly string[]): LiveAbCliOptions {
     }
     if (arg === '--dry-run') {
       dryRun = true;
+      continue;
     }
+    throw new Error(`Unknown live-ab argument: ${arg}`);
   }
 
   return {
