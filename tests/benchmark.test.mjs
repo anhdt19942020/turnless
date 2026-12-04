@@ -303,6 +303,118 @@ describe('offline-analyze', () => {
       assert.throws(() => offlineMod.assertSanitizedReport(JSON.stringify({ actor: username })));
     }
   });
+
+  it('classifies cd/Set-Location prefixed commands and PowerShell tool invocations', () => {
+    const lines = [
+      // Cold-start orientation via PowerShell + cd-prefixed git status (turns 0..1)
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps1',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p1', name: 'PowerShell', input: { command: 'Set-Location "D:/work/my app"; Get-ChildItem' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps2',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p2', name: 'Bash', input: { command: 'cd "D:/work/my app" && git status --short' } },
+          ],
+        },
+      }),
+      // Read-only git search burst with cd /d and quoted git -C path (turns 2..3)
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps3',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p3', name: 'Bash', input: { command: 'cd /d D:\\work\\repo && git diff --stat' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps4',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p4', name: 'PowerShell', input: { command: 'git -C "D:/work/my app" log -n 5 --oneline' } },
+          ],
+        },
+      }),
+      // Edit + cd-prefixed PowerShell verification command (turns 4..5)
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps5',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p5', name: 'Edit', input: { file_path: 'src/a.ts' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps6',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p6', name: 'PowerShell', input: { command: 'Set-Location -Path \'D:/work/my app\'; npm run typecheck' } },
+          ],
+        },
+      }),
+      // Multi-check burst across cd-prefixed Bash and PowerShell (turns 6..7)
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps7',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p7', name: 'Bash', input: { command: 'cd "D:/work/repo" && npm test' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps8',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p8', name: 'PowerShell', input: { command: 'cd D:/work/repo; npm run lint' } },
+          ],
+        },
+      }),
+      // Negative controls: unsafe redirection, bare cd, and mixed non-readonly segment must stay unbatched
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'ps9',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'p9', name: 'Bash', input: { command: 'cd "D:/work/repo" && git status > out.txt' } },
+            { type: 'tool_use', id: 'p10', name: 'Bash', input: { command: 'cd "D:/work/repo"' } },
+            { type: 'tool_use', id: 'p11', name: 'Bash', input: { command: 'cd "D:/work/repo" && rm -rf tmp && git status' } },
+          ],
+        },
+      }),
+    ];
+
+    const res = offlineMod.analyzeClaudeLines(lines);
+    assert.equal(res.totalToolCalls, 11);
+    assert.equal(res.burstBreakdown.coldStartBursts, 1);
+    assert.equal(res.burstBreakdown.searchBursts, 1);
+    assert.equal(res.burstBreakdown.editVerifyBursts, 1);
+    assert.equal(res.burstBreakdown.checkBursts, 1);
+    assert.equal(res.batchableCalls, 8);
+    assert.equal(res.projectedTurnlessCalls, 6);
+    assert.equal(res.callsSaved, 5);
+  });
 });
 
 describe('fixture-repo', () => {
@@ -424,6 +536,14 @@ describe('live-ab helpers', () => {
         JSON.stringify({ type: 'turn.started' }),
         JSON.stringify({
           type: 'item.completed',
+          item: { id: 'tc1', type: 'mcp_tool_call', tool: ' batch_search ' },
+        }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: { id: 'cmd1', type: 'command_execution', command: 'npm test' },
+        }),
+        JSON.stringify({
+          type: 'item.completed',
           item: { id: 'm1', type: 'agent_message', text: 'codex done' },
         }),
         JSON.stringify({
@@ -438,6 +558,10 @@ describe('live-ab helpers', () => {
     assert.equal(codexParsed.inputTokens, 900);
     assert.equal(codexParsed.cacheReadInputTokens, 300);
     assert.equal(codexParsed.outputTokens, 120);
+    assert.deepEqual(codexParsed.toolCallCounts, {
+      batch_search: 1,
+      command_execution: 1,
+    });
 
     assert.match(liveAbMod.TURN_ROUTING_INSTRUCTIONS, /batch_search/);
     assert.match(liveAbMod.TURN_ROUTING_INSTRUCTIONS, /batch_outline/);
@@ -470,5 +594,224 @@ describe('live-ab helpers', () => {
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
+  });
+
+  it('wires --claude on MCP config, parses stream-json tool calls, supports dual-server args, and aggregates repeat dispersion', () => {
+    const claudeMcp = liveAbMod.buildMcpConfigPayload({
+      host: 'claude',
+      serverEntryPath: '/opt/turnless/server.mjs',
+    });
+    assert.deepEqual(claudeMcp.mcpServers.turnless, {
+      command: 'node',
+      args: ['/opt/turnless/server.mjs', '--claude'],
+    });
+
+    const claudeOptOutMcp = liveAbMod.buildMcpConfigPayload({
+      host: 'claude',
+      serverEntryPath: '/opt/turnless/server.mjs',
+      claudeMode: false,
+    });
+    assert.deepEqual(claudeOptOutMcp.mcpServers.turnless.args, ['/opt/turnless/server.mjs']);
+
+    const codexMcp = liveAbMod.buildMcpConfigPayload({
+      host: 'codex',
+      serverEntryPath: '/opt/turnless/server.mjs',
+    });
+    assert.deepEqual(codexMcp.mcpServers.turnless.args, ['/opt/turnless/server.mjs']);
+
+    assert.deepEqual(liveAbMod.buildMcpConfigPayload({ host: 'claude' }), { mcpServers: {} });
+
+    const claudeCmd = liveAbMod.buildLiveArmCommand({
+      host: 'claude',
+      prompt: 'audit symbols',
+      mcpConfigPath: '/tmp/mcp.json',
+      systemPrompt: 'snapshot',
+    });
+    const outFmtIdx = claudeCmd.args.indexOf('--output-format');
+    assert.equal(claudeCmd.args[outFmtIdx + 1], 'stream-json');
+    assert.ok(claudeCmd.args.includes('--verbose'));
+
+    const streamStdout = [
+      JSON.stringify({ type: 'system', subtype: 'init' }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'm1',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'tu1', name: 'mcp__turnless__batch_outline', input: {} },
+            { type: 'tool_use', id: 'tu2', name: 'mcp__turnless__batch_read', input: {} },
+          ],
+        },
+      }),
+      // Duplicate id tu2 should not be double-counted
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'm1',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'tu2', name: 'mcp__turnless__batch_read', input: {} },
+            { type: 'tool_use', id: 'tu3', name: 'Read', input: {} },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        num_turns: 4,
+        duration_ms: 9100,
+        total_cost_usd: 1.25,
+        result: 'done',
+        usage: { input_tokens: 100, output_tokens: 450, cache_read_input_tokens: 185000 },
+      }),
+    ].join('\n');
+
+    const parsedStream = liveAbMod.parseClaudeJsonOutput(streamStdout);
+    assert.equal(parsedStream.resultText, 'done');
+    assert.equal(parsedStream.numTurns, 4);
+    assert.equal(parsedStream.totalCostUsd, 1.25);
+    assert.equal(parsedStream.cacheReadInputTokens, 185000);
+    assert.deepEqual(parsedStream.toolCallCounts, {
+      mcp__turnless__batch_outline: 1,
+      mcp__turnless__batch_read: 1,
+      Read: 1,
+    });
+
+    const parsedCli = liveAbMod.parseLiveAbCliArgs([
+      '--baseline-server',
+      'base.mjs',
+      '--candidate-server',
+      'cand.mjs',
+      '--claude',
+      '--repeats',
+      '3',
+      '--max-budget-usd',
+      '48',
+      '--tasks',
+      't1-symbol-audit,t4-multi-check-triage',
+    ]);
+    assert.equal(parsedCli.baselineServerEntryPath, 'base.mjs');
+    assert.equal(parsedCli.candidateServerEntryPath, 'cand.mjs');
+    assert.equal(parsedCli.claudeMode, true);
+    assert.equal(parsedCli.repeats, 3);
+    assert.equal(parsedCli.maxBudgetUsd, 48);
+    assert.deepEqual(parsedCli.tasks, ['t1-symbol-audit', 't4-multi-check-triage']);
+
+    assert.equal(liveAbMod.parseLiveAbCliArgs([]).repeats, 3);
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--repeats', '0']));
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--max-budget-usd', '-5']));
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--baseline-server']));
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--baseline-server', '--candidate-server', 'cand.mjs']));
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--timeout-ms', 'abc']));
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--tasks', 't1']));
+    assert.throws(() => liveAbMod.parseLiveAbCliArgs(['--repeat', '1']));
+
+    // Fail closed when stream-json is truncated without a result event or contains only an error/primitive
+    const truncatedStream = [
+      JSON.stringify({ type: 'system', subtype: 'init' }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'm1',
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'tu1', name: 'mcp__turnless__batch_read', input: {} }],
+        },
+      }),
+    ].join('\n');
+    const parsedTruncated = liveAbMod.parseClaudeJsonOutput(truncatedStream);
+    assert.equal(parsedTruncated.isError, true);
+    assert.deepEqual(parsedTruncated.toolCallCounts, { mcp__turnless__batch_read: 1 });
+    assert.equal(liveAbMod.parseClaudeJsonOutput(JSON.stringify({ type: 'error', message: 'boom' })).isError, true);
+    assert.equal(liveAbMod.parseClaudeJsonOutput(JSON.stringify('ok')).isError, true);
+
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'turnless-prompt-test-'));
+    try {
+      fixtureMod.createFixtureRepo(tmpRepo, { initGit: false });
+      const abBasePrompt = liveAbMod.buildArmSystemPrompt({
+        comparisonMode: 'ab-servers',
+        arm: 'baseline',
+        repoDir: tmpRepo,
+      });
+      const abCandPrompt = liveAbMod.buildArmSystemPrompt({
+        comparisonMode: 'ab-servers',
+        arm: 'candidate',
+        repoDir: tmpRepo,
+      });
+      assert.equal(abBasePrompt, abCandPrompt);
+      assert.doesNotMatch(abBasePrompt, /Turnless MCP routing rules:/);
+      assert.match(abBasePrompt, /\[turnless workspace snapshot/);
+
+      assert.equal(
+        liveAbMod.buildArmSystemPrompt({ comparisonMode: 'control-vs-turnless', arm: 'baseline', repoDir: tmpRepo }),
+        undefined,
+      );
+      const turnlessPrompt = liveAbMod.buildArmSystemPrompt({
+        comparisonMode: 'control-vs-turnless',
+        arm: 'candidate',
+        repoDir: tmpRepo,
+      });
+      assert.match(turnlessPrompt, /Turnless MCP routing rules:/);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+
+    const disp = liveAbMod.computeDispersion([4, 6, 8]);
+    assert.equal(disp.count, 3);
+    assert.equal(disp.mean, 6);
+    assert.equal(disp.median, 6);
+    assert.equal(disp.min, 4);
+    assert.equal(disp.max, 8);
+    assert.equal(disp.stddev, 2);
+
+    const makeRun = (repeatIndex, numTurns, totalCostUsd, cacheReadInputTokens, counts) => ({
+      repeatIndex,
+      passed: true,
+      numTurns,
+      durationMs: 10000,
+      totalCostUsd,
+      inputTokens: 10,
+      outputTokens: 500,
+      cacheReadInputTokens,
+      toolCalls: liveAbMod.summarizeToolCalls(counts),
+    });
+
+    const report = liveAbMod.buildLiveAbReport({
+      host: 'claude',
+      comparisonMode: 'ab-servers',
+      claudeMode: true,
+      repeats: 3,
+      armLabels: { baseline: 'baseline-claude', candidate: 'candidate-claude' },
+      taskRuns: [
+        {
+          taskId: 't1-symbol-audit',
+          baselineRuns: [
+            makeRun(0, 6, 1.4, 200000, { mcp__turnless__batch_search: 1, Read: 3 }),
+            makeRun(1, 5, 1.3, 190000, { mcp__turnless__batch_search: 1, Read: 3 }),
+            makeRun(2, 7, 1.5, 210000, { mcp__turnless__batch_search: 1, Read: 3 }),
+          ],
+          candidateRuns: [
+            makeRun(0, 4, 1.2, 180000, { mcp__turnless__batch_outline: 1, mcp__turnless__batch_read: 1 }),
+            makeRun(1, 4, 1.2, 180000, { mcp__turnless__batch_outline: 1, mcp__turnless__batch_read: 1 }),
+            makeRun(2, 4, 1.2, 180000, { mcp__turnless__batch_outline: 1, mcp__turnless__batch_read: 1 }),
+          ],
+        },
+      ],
+    });
+
+    assert.equal(report.schemaVersion, 2);
+    assert.equal(report.repeats, 3);
+    assert.equal(report.summary.baselineTurns.mean, 6);
+    assert.equal(report.summary.baselineTurns.stddev, 1);
+    assert.equal(report.summary.candidateTurns.mean, 4);
+    assert.equal(report.summary.costSavedUsdMean, 0.2);
+    assert.equal(report.summary.baselineCacheReadInputTokens.mean, 200000);
+    assert.equal(report.summary.candidateCacheReadInputTokens.mean, 180000);
+    assert.equal(report.summary.baselineToolCalls.readOutlineRate, 0);
+    assert.equal(report.summary.candidateToolCalls.readOutlineRate, 1);
+    assert.equal(report.summary.readOutlineRateDelta, 1);
+    assert.equal(report.summary.repeatTotals.length, 3);
+    assert.doesNotThrow(() => offlineMod.assertSanitizedReport(JSON.stringify(report)));
   });
 });

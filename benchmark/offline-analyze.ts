@@ -110,10 +110,23 @@ const VERIFICATION_CMD_PATTERNS: RegExp[] = [
   /^(?:pytest|mypy|ruff\s+check|go\s+(?:test|vet)|cargo\s+(?:test|check|clippy)|phpunit|composer\s+test)\b/i,
 ];
 
+const SHELL_TOOL_NAMES = new Set([
+  'bash',
+  'powershell',
+  'exec',
+  'exec_command',
+  'shell',
+  'shell_command',
+  'run_command',
+]);
+
+const LEADING_DIR_CHANGE_PREFIX =
+  /^(?:Set-Location|cd|sl|Push-Location|pushd)\s+(?:(?:-LiteralPath|-Path|\/d)\s+)?(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:&&|;)\s*/i;
+
 const ORIENTATION_BASH_PATTERNS: RegExp[] = [
-  /^(?:ls|dir|tree|pwd)\b/i,
+  /^(?:ls|dir|tree|pwd|Get-ChildItem|gci|Get-Location)\b/i,
   /^find\s+\S+(?:\s+-maxdepth\s+[123])?/i,
-  /^git\s+(?:status|log|branch|rev-parse)\b/i,
+  /^git\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?(?:status|log|branch|rev-parse)\b/i,
 ];
 
 function roundOneDecimal(value: number): number {
@@ -149,17 +162,33 @@ function hasUnsafeRedirection(command: string): boolean {
   return /[<>]/.test(withoutStderrRedirect);
 }
 
-function isReadOnlyGitCommand(command: string): boolean {
+function stripLeadingDirectoryChange(command: string): string {
+  let current = command.trim();
+  while (LEADING_DIR_CHANGE_PREFIX.test(current)) {
+    current = current.replace(LEADING_DIR_CHANGE_PREFIX, '').trim();
+  }
+  return current;
+}
+
+function extractSafeShellSegments(command: string): string[] {
   const trimmed = command.trim();
   if (!trimmed || hasUnsafeRedirection(trimmed)) {
-    return false;
+    return [];
   }
-  const segments = splitShellSegments(trimmed);
+  const normalized = stripLeadingDirectoryChange(trimmed);
+  if (!normalized) {
+    return [];
+  }
+  return splitShellSegments(normalized);
+}
+
+function isReadOnlyGitCommand(command: string): boolean {
+  const segments = extractSafeShellSegments(command);
   if (segments.length === 0) {
     return false;
   }
   return segments.every((seg) => {
-    const match = /^git\s+(?:-C\s+\S+\s+)?([a-z-]+)(?:\s+(.*))?$/i.exec(seg);
+    const match = /^git\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?([a-z-]+)(?:\s+(.*))?$/i.exec(seg);
     if (!match) return false;
     const sub = (match[1] ?? '').toLowerCase();
     const rest = match[2] ?? '';
@@ -174,11 +203,7 @@ function isReadOnlyGitCommand(command: string): boolean {
 }
 
 function isVerificationCommand(command: string): boolean {
-  const trimmed = command.trim();
-  if (!trimmed || hasUnsafeRedirection(trimmed)) {
-    return false;
-  }
-  const segments = splitShellSegments(trimmed);
+  const segments = extractSafeShellSegments(command);
   if (segments.length === 0) {
     return false;
   }
@@ -186,11 +211,7 @@ function isVerificationCommand(command: string): boolean {
 }
 
 function isOrientationBashCommand(command: string): boolean {
-  const trimmed = command.trim();
-  if (!trimmed || hasUnsafeRedirection(trimmed)) {
-    return false;
-  }
-  const segments = splitShellSegments(trimmed);
+  const segments = extractSafeShellSegments(command);
   if (segments.length === 0) {
     return false;
   }
@@ -263,14 +284,7 @@ function classifyToolInvocation(raw: RawToolInvocation, index: number): ParsedTo
     };
   }
 
-  if (
-    normalized === 'bash'
-    || normalized === 'exec'
-    || normalized === 'exec_command'
-    || normalized === 'shell'
-    || normalized === 'shell_command'
-    || normalized === 'run_command'
-  ) {
+  if (SHELL_TOOL_NAMES.has(normalized)) {
     const cmd = extractStringArg(raw.input, ['command', 'cmd', 'CommandLine']);
     const orientationBash = isOrientationBashCommand(cmd);
     if (isVerificationCommand(cmd)) {
