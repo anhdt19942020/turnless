@@ -326,6 +326,7 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
 
     const rulesText = fs.readFileSync(rulesPath, 'utf8');
     assert.ok(rulesText.startsWith('---\ndescription: "turnless MCP tool routing rules"\nalwaysApply: true\n---'));
+    assert.ok(!rulesText.includes('OMP tool-command syntax'));
 
     const doc = await runCli(['doctor', '--host', 'cursor', '--json'], { homeDir });
     assert.equal(doc.exitCode, 0, doc.stdout);
@@ -378,6 +379,15 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
     const rulesText = fs.readFileSync(rulesPath, 'utf8');
     assert.ok(rulesText.startsWith('---\ndescription: "turnless MCP tool routing rules"\nalwaysApply: true\n---'));
     assert.equal(fs.existsSync(extPath), true);
+    // OMP calls MCP tools as shell commands; the rules must teach `-j` syntax and JSON-escaped regex.
+    assert.match(rulesText, /do not run `--help` first/);
+    const jsonExamples = [...rulesText.matchAll(/`(\{"queries".*?\})`/g)].map((m) => JSON.parse(m[1]));
+    assert.equal(jsonExamples.length, 1);
+    assert.equal(jsonExamples[0].queries[0].pattern, "it\\('");
+    const inlineJson = /-j '(\{.*?\})'/.exec(rulesText);
+    assert.ok(inlineJson);
+    assert.equal(JSON.parse(inlineJson[1]).queries.length, 2);
+    assert.ok(rulesText.includes('"pattern":"createVerdict\\\\("'));
 
     const doc = await runCli(['doctor', '--host', 'omp', '--json'], { homeDir });
     assert.equal(doc.exitCode, 0, doc.stdout);
