@@ -282,11 +282,13 @@ describe('offline-analyze', () => {
             { type: 'toolCall', name: 'bash', arguments: { command: 'mcp__turnless_batch_search --help' } },
             { type: 'toolCall', name: 'bash', arguments: { command: `mcp__turnless_batch_search -j '{"queries":[]}'` } },
             { type: 'toolCall', name: 'bash', arguments: { command: 'git status' } },
+            { type: 'toolCall', name: 'bash', arguments: { command: 'mcp__turnless_batch_check --help; git branch --show-current' } },
+            { type: 'toolCall', name: 'bash', arguments: { command: `cd repo && mcp__turnless_batch_read -j '{"specs":["a.ts:1-5"]}'` } },
           ],
         },
       }),
     ]);
-    assert.deepEqual(ompViaShell.turnlessToolCounts, { batch_search: 1 });
+    assert.deepEqual(ompViaShell.turnlessToolCounts, { batch_search: 1, batch_read: 1 });
 
     const withoutTurnless = offlineMod.analyzeClaudeLines([
       JSON.stringify({

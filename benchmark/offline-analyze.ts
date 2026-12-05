@@ -400,10 +400,11 @@ function turnlessToolOfInvocation(inv: RawToolInvocation): string | null {
   const direct = turnlessToolName(inv.name);
   if (direct) return direct;
   if (!SHELL_TOOL_NAMES.has(inv.name.trim().toLowerCase())) return null;
-  const command = extractStringArg(inv.input, ['command', 'cmd', 'CommandLine']).trim();
-  const [firstToken = '', ...rest] = command.split(/\s+/);
-  if (rest.join(' ').trim() === '--help') return null;
-  return turnlessToolName(firstToken);
+  const command = stripLeadingDirectoryChange(extractStringArg(inv.input, ['command', 'cmd', 'CommandLine']));
+  const [toolCommand = ''] = splitShellSegments(command);
+  const [firstToken = '', ...args] = toolCommand.split(/\s+/);
+  const isHelpProbe = args.length === 1 && (args[0] === '--help' || args[0] === '-h');
+  return isHelpProbe ? null : turnlessToolName(firstToken);
 }
 
 function countTurnlessTools(invocations: readonly RawToolInvocation[]): Record<string, number> {
@@ -894,8 +895,8 @@ function sumOf(sessions: readonly SessionAnalysis[], pick: (s: SessionAnalysis) 
   return sessions.reduce((total, session) => total + pick(session), 0);
 }
 
-function perSession(total: number, sessions: number): number {
-  return sessions > 0 ? roundOneDecimal(total / sessions) : 0;
+function average(total: number, count: number): number {
+  return count > 0 ? roundOneDecimal(total / count) : 0;
 }
 
 function summarizeCohort(sessions: readonly SessionAnalysis[]): CohortSummary {
@@ -904,12 +905,12 @@ function summarizeCohort(sessions: readonly SessionAnalysis[]): CohortSummary {
   const missed = sumOf(sessions, (s) => s.callsSaved);
   return {
     sessions: sessions.length,
-    avgToolCallsPerSession: perSession(calls, sessions.length),
-    avgToolTurnsPerSession: perSession(turns, sessions.length),
-    avgToolCallsPerTurn: perSession(calls, turns),
-    avgMissedBatchableCallsPerSession: perSession(missed, sessions.length),
+    avgToolCallsPerSession: average(calls, sessions.length),
+    avgToolTurnsPerSession: average(turns, sessions.length),
+    avgToolCallsPerTurn: average(calls, turns),
+    avgMissedBatchableCallsPerSession: average(missed, sessions.length),
     missedBatchablePct: calls > 0 ? roundOneDecimal((missed / calls) * 100) : 0,
-    avgOversizedOutputsPerSession: perSession(sumOf(sessions, (s) => s.oversizedToolOutputs), sessions.length),
+    avgOversizedOutputsPerSession: average(sumOf(sessions, (s) => s.oversizedToolOutputs), sessions.length),
   };
 }
 
