@@ -19,6 +19,18 @@ Every number below is measured directly on this repo's benchmark suite — no sy
 
 ---
 
+## Turnless in Action
+
+**One MCP call, three queries.** This `batch_search` run finds text, matches test files by glob, and lists tracked files with read-only Git in the same call.
+
+![Batch search returns three result sets from one call: a symbol match, matching test files, and Git-tracked tool files](assets/demo/batch-search.png)
+
+**Workspace snapshot.** This excerpt shows the stack, npm scripts, and repository layout that a session can start with.
+
+![Turnless workspace snapshot for this repository, showing TypeScript, npm scripts, and the source and test directories](assets/demo/workspace-snapshot.png)
+
+---
+
 ## Quickstart
 
 Requires **Node.js >= 20**.
