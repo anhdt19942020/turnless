@@ -294,8 +294,12 @@ describe('TurnlessMcpServer handleMessage', () => {
       claudeTools.map((t) => t.name),
       ['batch_search', 'batch_outline', 'batch_read', 'batch_edit', 'batch_check'],
     );
-    assert.deepEqual(claudeTools[0]._meta, { 'anthropic/alwaysLoad': true });
-    assert.equal(claudeTools.slice(1).every((t) => t._meta === undefined), true);
+    const alwaysLoaded = (tools) => tools.filter((t) => t._meta?.['anthropic/alwaysLoad'] === true).map((t) => t.name);
+    assert.deepEqual(alwaysLoaded(claudeTools), ['batch_search', 'batch_read']);
+    assert.equal(
+      claudeTools.filter((t) => !['batch_search', 'batch_read'].includes(t.name)).every((t) => t._meta === undefined),
+      true,
+    );
     const claudeBytes = Buffer.byteLength(JSON.stringify({ tools: claudeTools }), 'utf8');
     assert.ok(claudeBytes < 8000, `Expected Claude tools/list < 8000 bytes, got ${claudeBytes}`);
 
@@ -356,8 +360,7 @@ describe('TurnlessMcpServer handleMessage', () => {
     assert.equal(claudeWire.length, 2);
     assert.ok(claudeWire[0].result.instructions.startsWith(expectedPrefix));
     assert.doesNotMatch(claudeWire[0].result.instructions, /turnless workspace snapshot/);
-    assert.deepEqual(claudeWire[1].result.tools[0]._meta, { 'anthropic/alwaysLoad': true });
-    assert.equal(claudeWire[1].result.tools.slice(1).every((t) => t._meta === undefined), true);
+    assert.deepEqual(alwaysLoaded(claudeWire[1].result.tools), ['batch_search', 'batch_read']);
     assert.ok(Buffer.byteLength(JSON.stringify({ tools: claudeWire[1].result.tools }), 'utf8') < 8000);
 
     const defaultWire = await runStdioEntry([]);
