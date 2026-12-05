@@ -141,7 +141,10 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
     });
     const responses = stdout.trim().split('\n').map((l) => JSON.parse(l));
     assert.ok(responses[0].result.instructions.startsWith('For 2+ independent searches, use one `batch_search` call with `queries[]` instead of separate Grep, Glob, or shell searches.'));
-    assert.deepEqual(responses[1].result.tools[0]._meta, { 'anthropic/alwaysLoad': true });
+    assert.deepEqual(
+      responses[1].result.tools.filter((t) => t._meta?.['anthropic/alwaysLoad'] === true).map((t) => t.name),
+      ['batch_search', 'batch_read'],
+    );
   });
 
   it('supports CLI --version, --help, snapshot, and fails cleanly on invalid arguments', async () => {
