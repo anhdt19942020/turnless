@@ -47,7 +47,7 @@ const OMP_NOTE = [
   '> - JSON needs every regex backslash doubled: `"pattern":"createVerdict\\\\("`. A lone `\\(` is invalid JSON and the call fails before it runs. Single quotes pass the text through unchanged.',
   '> - When the JSON itself contains a single quote, feed it on stdin instead of `-j`:',
   ">   `mcp__turnless_batch_search - <<'JSON'` / `{\"queries\":[{\"type\":\"regex\",\"pattern\":\"it\\\\('\",\"path\":\"tests\"}]}` / `JSON` (one item per line).",
-  '> - Limits are validated before the call: `maxResults` 1..200 per query, `maxChars` 200..32000.',
+  '> - `maxResults` above 200 per query is rejected before the call runs; `maxChars` is clamped to 200..32000.',
   '',
   '',
 ].join('\n');
