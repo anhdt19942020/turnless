@@ -19,6 +19,18 @@ Mọi số liệu bên dưới đều được đo trực tiếp trên bộ benc
 
 ---
 
+## Turnless hoạt động thực tế
+
+**Một lần gọi MCP, ba truy vấn.** Lần chạy `batch_search` này gộp tìm văn bản, lọc file test theo glob và liệt kê file được Git theo dõi bằng lệnh chỉ đọc.
+
+![Batch search trả về ba nhóm kết quả trong một lần gọi: vị trí symbol, file test khớp mẫu và các file tool được Git theo dõi](assets/demo/batch-search.png)
+
+**Workspace snapshot.** Đoạn trích cho thấy stack, các lệnh npm và cấu trúc repo mà phiên làm việc có thể nhận ngay khi bắt đầu.
+
+![Workspace snapshot của repo Turnless, gồm TypeScript, các lệnh npm và thư mục mã nguồn, kiểm thử](assets/demo/workspace-snapshot.png)
+
+---
+
 ## Cài đặt nhanh
 
 Yêu cầu **Node.js >= 20**.

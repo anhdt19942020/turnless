@@ -13,6 +13,7 @@
   "files": [
     "dist",
     "claude-plugin",
+    "assets/demo",
     "CHANGELOG.md",
     "README.md",
     "README.vi.md",
