@@ -38,14 +38,29 @@ const ANTIGRAVITY_NOTE = `> **Antigravity multi-workspace mode:** Always pass \`
 
 `;
 
+// OMP mounts MCP tools as shell commands (`mcp__turnless_<tool>`) and its mount notice says to run `--help`
+// first. Transcripts showed one wasted `--help` call per tool and ~1 in 6 calls failing on under-escaped
+// regex backslashes inside `-j` JSON or on schema limits, so the call syntax is spelled out here.
+const OMP_NOTE = [
+  '> **OMP tool-command syntax:** turnless tools are shell commands named `mcp__turnless_<tool>` (e.g. `mcp__turnless_batch_search`). The Quick Schemas below are the full argument shape: call the tool directly, do not run `--help` first.',
+  '> - Pass arguments as one JSON object: `mcp__turnless_batch_search -j \'{"queries":[{"pattern":"foo","path":"src"},{"type":"git","pattern":"status --short"}]}\'`',
+  '> - JSON needs every regex backslash doubled: `"pattern":"createVerdict\\\\("`. A lone `\\(` is invalid JSON and the call fails before it runs. Single quotes pass the text through unchanged.',
+  '> - When the JSON itself contains a single quote, feed it on stdin instead of `-j`:',
+  ">   `mcp__turnless_batch_search - <<'JSON'` / `{\"queries\":[{\"type\":\"regex\",\"pattern\":\"it\\\\('\",\"path\":\"tests\"}]}` / `JSON` (one item per line).",
+  '> - `maxResults` above 200 per query is rejected before the call runs; `maxChars` is clamped to 200..32000.',
+  '',
+  '',
+].join('\n');
+
 /**
  * Render host-specific MCP tool routing rules.
  */
 export function renderRoutingRules(host: RoutingHost): string {
   switch (host) {
     case 'cursor':
-    case 'omp':
       return `${FRONTMATTER}${ROUTING_BODY}`;
+    case 'omp':
+      return `${FRONTMATTER}${OMP_NOTE}${ROUTING_BODY}`;
     case 'claude':
       return `${CLAUDE_HEADER}${ROUTING_BODY}`;
     case 'antigravity':

@@ -39,6 +39,34 @@ export interface SessionAnalysis {
   estimatedTokensSaved: number;
   oversizedToolOutputs: number;
   burstBreakdown: BurstBreakdown;
+  /** Distinct assistant turns that issued at least one tool call. */
+  toolTurns: number;
+  /** Real turnless MCP calls found in the transcript, keyed by tool name. */
+  turnlessToolCounts: Record<string, number>;
+}
+
+/** Per-session averages for one cohort of sessions. */
+export interface CohortSummary {
+  sessions: number;
+  avgToolCallsPerSession: number;
+  avgToolTurnsPerSession: number;
+  avgToolCallsPerTurn: number;
+  /** Native calls that could still have been batched (the projection's callsSaved). */
+  avgMissedBatchableCallsPerSession: number;
+  missedBatchablePct: number;
+  avgOversizedOutputsPerSession: number;
+}
+
+/**
+ * Observed turnless adoption. The cohort comparison is correlational: sessions that
+ * used turnless differ in date, project, and task size from those that did not.
+ */
+export interface TurnlessUsageSummary {
+  sessionsUsingTurnless: number;
+  turnlessCalls: number;
+  toolCounts: Record<string, number>;
+  withTurnless: CohortSummary;
+  withoutTurnless: CohortSummary;
 }
 
 export interface HostAnalysisSummary {
@@ -52,6 +80,7 @@ export interface HostAnalysisSummary {
   estimatedTokensSaved: number;
   oversizedToolOutputs: number;
   burstBreakdown: BurstBreakdown;
+  turnlessUsage: TurnlessUsageSummary;
 }
 
 export interface OfflineBenchmarkReport {
@@ -357,12 +386,56 @@ function countDistinctTurns(calls: readonly ParsedToolCall[]): number {
   return turns.size;
 }
 
+// Claude/Codex: mcp__turnless__batch_search; Antigravity: mcp_turnless_turnless_batch_search.
+const TURNLESS_TOOL_NAME = /(?:^|[_.:-])turnless[_.:-]+(?:turnless[_.:-]+)?([a-z][a-z_]*)$/i;
+
+export function turnlessToolName(rawName: string): string | null {
+  const match = TURNLESS_TOOL_NAME.exec(rawName.trim());
+  return match?.[1] ? match[1].toLowerCase() : null;
+}
+
+// OMP mounts MCP tools as shell commands, so a call arrives as `bash` running `mcp__turnless_batch_search -j '{...}'`.
+// `--help` probes are discovery overhead, not usage.
+function turnlessToolOfInvocation(inv: RawToolInvocation): string | null {
+  const direct = turnlessToolName(inv.name);
+  if (direct) return direct;
+  if (!SHELL_TOOL_NAMES.has(inv.name.trim().toLowerCase())) return null;
+  const command = stripLeadingDirectoryChange(extractStringArg(inv.input, ['command', 'cmd', 'CommandLine']));
+  const [toolCommand = ''] = splitShellSegments(command);
+  const [firstToken = '', ...args] = toolCommand.split(/\s+/);
+  const isHelpProbe = args.length === 1 && (args[0] === '--help' || args[0] === '-h');
+  return isHelpProbe ? null : turnlessToolName(firstToken);
+}
+
+function countTurnlessTools(invocations: readonly RawToolInvocation[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const inv of invocations) {
+    const tool = turnlessToolOfInvocation(inv);
+    if (tool) counts[tool] = (counts[tool] ?? 0) + 1;
+  }
+  return counts;
+}
+
+function analyzeSession(
+  host: OfflineHost,
+  invocations: readonly RawToolInvocation[],
+  oversizedOutputs: number,
+  oversizedExcessChars: number,
+): SessionAnalysis {
+  const parsedCalls = invocations.map((inv, index) => classifyToolInvocation(inv, index));
+  return {
+    ...analyzeParsedCalls(host, parsedCalls, oversizedOutputs, oversizedExcessChars),
+    toolTurns: countDistinctTurns(parsedCalls),
+    turnlessToolCounts: countTurnlessTools(invocations),
+  };
+}
+
 function analyzeParsedCalls(
   host: OfflineHost,
   calls: readonly ParsedToolCall[],
   oversizedOutputs: number,
   oversizedExcessChars: number,
-): SessionAnalysis {
+): Omit<SessionAnalysis, 'toolTurns' | 'turnlessToolCounts'> {
   const totalToolCalls = calls.length;
   if (totalToolCalls === 0) {
     return {
@@ -618,8 +691,7 @@ export function analyzeClaudeLines(lines: readonly string[]): SessionAnalysis {
     }
   }
 
-  const parsedCalls = rawInvocations.map((inv, index) => classifyToolInvocation(inv, index));
-  return analyzeParsedCalls('claude', parsedCalls, oversizedOutputs, oversizedExcessChars);
+  return analyzeSession('claude', rawInvocations, oversizedOutputs, oversizedExcessChars);
 }
 
 /**
@@ -694,8 +766,7 @@ export function analyzeOmpLines(lines: readonly string[]): SessionAnalysis {
     }
   }
 
-  const parsedCalls = rawInvocations.map((inv, index) => classifyToolInvocation(inv, index));
-  return analyzeParsedCalls('omp', parsedCalls, oversizedOutputs, oversizedExcessChars);
+  return analyzeSession('omp', rawInvocations, oversizedOutputs, oversizedExcessChars);
 }
 
 function parseLooseToolInput(raw: unknown): Record<string, unknown> {
@@ -771,8 +842,7 @@ export function analyzeCodexLines(lines: readonly string[]): SessionAnalysis {
     }
   }
 
-  const parsedCalls = rawInvocations.map((inv, index) => classifyToolInvocation(inv, index));
-  return analyzeParsedCalls('codex', parsedCalls, oversizedOutputs, oversizedExcessChars);
+  return analyzeSession('codex', rawInvocations, oversizedOutputs, oversizedExcessChars);
 }
 
 /**
@@ -818,8 +888,53 @@ export function analyzeAntigravityLines(lines: readonly string[]): SessionAnalys
     }
   }
 
-  const parsedCalls = rawInvocations.map((inv, index) => classifyToolInvocation(inv, index));
-  return analyzeParsedCalls('antigravity', parsedCalls, oversizedOutputs, oversizedExcessChars);
+  return analyzeSession('antigravity', rawInvocations, oversizedOutputs, oversizedExcessChars);
+}
+
+function sumOf(sessions: readonly SessionAnalysis[], pick: (s: SessionAnalysis) => number): number {
+  return sessions.reduce((total, session) => total + pick(session), 0);
+}
+
+function average(total: number, count: number): number {
+  return count > 0 ? roundOneDecimal(total / count) : 0;
+}
+
+function summarizeCohort(sessions: readonly SessionAnalysis[]): CohortSummary {
+  const calls = sumOf(sessions, (s) => s.totalToolCalls);
+  const turns = sumOf(sessions, (s) => s.toolTurns);
+  const missed = sumOf(sessions, (s) => s.callsSaved);
+  return {
+    sessions: sessions.length,
+    avgToolCallsPerSession: average(calls, sessions.length),
+    avgToolTurnsPerSession: average(turns, sessions.length),
+    avgToolCallsPerTurn: average(calls, turns),
+    avgMissedBatchableCallsPerSession: average(missed, sessions.length),
+    missedBatchablePct: calls > 0 ? roundOneDecimal((missed / calls) * 100) : 0,
+    avgOversizedOutputsPerSession: average(sumOf(sessions, (s) => s.oversizedToolOutputs), sessions.length),
+  };
+}
+
+function totalTurnlessCalls(session: SessionAnalysis): number {
+  return Object.values(session.turnlessToolCounts).reduce((total, count) => total + count, 0);
+}
+
+function summarizeTurnlessUsage(sessions: readonly SessionAnalysis[]): TurnlessUsageSummary {
+  const toolCounts: Record<string, number> = {};
+  for (const session of sessions) {
+    for (const [tool, count] of Object.entries(session.turnlessToolCounts)) {
+      toolCounts[tool] = (toolCounts[tool] ?? 0) + count;
+    }
+  }
+  const sortedToolCounts = Object.fromEntries(Object.entries(toolCounts).sort(([, a], [, b]) => b - a));
+  const withTurnless = sessions.filter((s) => totalTurnlessCalls(s) > 0);
+  const withoutTurnless = sessions.filter((s) => totalTurnlessCalls(s) === 0);
+  return {
+    sessionsUsingTurnless: withTurnless.length,
+    turnlessCalls: sumOf(sessions, totalTurnlessCalls),
+    toolCounts: sortedToolCounts,
+    withTurnless: summarizeCohort(withTurnless),
+    withoutTurnless: summarizeCohort(withoutTurnless),
+  };
 }
 
 export function aggregateHostAnalyses(sessions: readonly SessionAnalysis[]): HostAnalysisSummary {
@@ -866,6 +981,7 @@ export function aggregateHostAnalyses(sessions: readonly SessionAnalysis[]): Hos
     estimatedTokensSaved,
     oversizedToolOutputs,
     burstBreakdown: breakdown,
+    turnlessUsage: summarizeTurnlessUsage(sessions),
   };
 }
 
@@ -884,7 +1000,9 @@ export function buildOfflineReport(
       savedCallOverheadTokens: SAVED_CALL_OVERHEAD_TOKENS,
       savedTurnOverheadTokens: SAVED_TURN_OVERHEAD_TOKENS,
       oversizedOutputCapChars: OVERSIZED_OUTPUT_CHARS,
-      note: 'Estimated call, turn, and token savings derived from burst patterns; not billed telemetry.',
+      note:
+        'Estimated call, turn, and token savings derived from burst patterns; not billed telemetry. '
+        + 'turnlessUsage counts real turnless MCP calls; its with/without cohort comparison is correlational, not causal.',
     },
     hosts: {
       claude: aggregateHostAnalyses(claudeSessions),
@@ -1101,7 +1219,8 @@ export function runOfflineCli(argv: readonly string[] = process.argv.slice(2)): 
       `Offline benchmark complete: sessions=${summary.sessionsAnalyzed}, calls=${summary.totalToolCalls}, ` +
         `projected=${summary.projectedTurnlessCalls}, saved=${summary.callsSaved} (${summary.callsSavedPct}%), ` +
         `estTurnsSaved=${summary.estimatedTurnsSaved}, estTokensSaved=${summary.estimatedTokensSaved}, ` +
-        `oversizedOutputs=${summary.oversizedToolOutputs}\n`,
+        `oversizedOutputs=${summary.oversizedToolOutputs}, ` +
+        `turnlessSessions=${summary.turnlessUsage.sessionsUsingTurnless}, turnlessCalls=${summary.turnlessUsage.turnlessCalls}\n`,
     );
     return;
   }
