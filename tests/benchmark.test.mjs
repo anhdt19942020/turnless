@@ -235,6 +235,90 @@ describe('offline-analyze', () => {
     assert.doesNotThrow(() => offlineMod.assertSanitizedReport(serialized));
   });
 
+  it('counts real turnless MCP calls per host naming and splits with/without cohorts', () => {
+    assert.equal(offlineMod.turnlessToolName('mcp__turnless__batch_search'), 'batch_search');
+    assert.equal(offlineMod.turnlessToolName('mcp_turnless_turnless_batch_read'), 'batch_read');
+    assert.equal(offlineMod.turnlessToolName('Read'), null);
+    assert.equal(offlineMod.turnlessToolName('mcp__other__search'), null);
+
+    const withTurnless = offlineMod.analyzeClaudeLines([
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'a1',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', name: 'mcp__turnless__batch_search', input: { queries: [] } },
+            { type: 'tool_use', name: 'mcp__turnless__batch_read', input: { files: [] } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'a2',
+          role: 'assistant',
+          content: [{ type: 'tool_use', name: 'mcp__turnless__batch_search', input: { queries: [] } }],
+        },
+      }),
+    ]);
+    assert.equal(withTurnless.toolTurns, 2);
+    assert.deepEqual(withTurnless.turnlessToolCounts, { batch_search: 2, batch_read: 1 });
+
+    const agyWithTurnless = offlineMod.analyzeAntigravityLines([
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'mcp_turnless_turnless_batch_check', args: { commands: [] } }],
+      }),
+    ]);
+    assert.deepEqual(agyWithTurnless.turnlessToolCounts, { batch_check: 1 });
+
+    const ompViaShell = offlineMod.analyzeOmpLines([
+      JSON.stringify({
+        type: 'message',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'toolCall', name: 'bash', arguments: { command: 'mcp__turnless_batch_search --help' } },
+            { type: 'toolCall', name: 'bash', arguments: { command: `mcp__turnless_batch_search -j '{"queries":[]}'` } },
+            { type: 'toolCall', name: 'bash', arguments: { command: 'git status' } },
+          ],
+        },
+      }),
+    ]);
+    assert.deepEqual(ompViaShell.turnlessToolCounts, { batch_search: 1 });
+
+    const withoutTurnless = offlineMod.analyzeClaudeLines([
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id: 'b1',
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', name: 'Read', input: { file_path: 'src/x.ts' } },
+            { type: 'tool_use', name: 'Read', input: { file_path: 'src/y.ts' } },
+          ],
+        },
+      }),
+    ]);
+    assert.deepEqual(withoutTurnless.turnlessToolCounts, {});
+
+    const report = offlineMod.buildOfflineReport([withTurnless, withoutTurnless], [], [], [agyWithTurnless]);
+    const claudeUsage = report.hosts.claude.turnlessUsage;
+    assert.equal(claudeUsage.sessionsUsingTurnless, 1);
+    assert.equal(claudeUsage.turnlessCalls, 3);
+    assert.deepEqual(Object.keys(claudeUsage.toolCounts), ['batch_search', 'batch_read']);
+    assert.equal(claudeUsage.withTurnless.sessions, 1);
+    assert.equal(claudeUsage.withTurnless.avgToolTurnsPerSession, 2);
+    assert.equal(claudeUsage.withTurnless.avgToolCallsPerTurn, 1.5);
+    assert.equal(claudeUsage.withoutTurnless.sessions, 1);
+    assert.equal(claudeUsage.withoutTurnless.avgMissedBatchableCallsPerSession, 1);
+    assert.equal(claudeUsage.withoutTurnless.missedBatchablePct, 50);
+    assert.deepEqual(report.combined.turnlessUsage.toolCounts, { batch_search: 2, batch_read: 1, batch_check: 1 });
+    assert.equal(report.combined.turnlessUsage.sessionsUsingTurnless, 2);
+    assert.doesNotThrow(() => offlineMod.assertSanitizedReport(JSON.stringify(report)));
+  });
+
   it('parses Codex rollout and Antigravity transcript JSONL sessions safely', () => {
     const codexLines = [
       JSON.stringify({ type: 'event_msg', payload: { type: 'task_started' } }),
