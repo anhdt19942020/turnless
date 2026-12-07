@@ -37,8 +37,13 @@ function buildInstructionsProvider(
   return undefined;
 }
 
+// Claude Code defers MCP tool schemas behind ToolSearch, and models rarely load them: in real transcripts the
+// deferred tools were almost never called. Searching and reading are the highest-volume native bursts, so those
+// two schemas are always loaded; edit and check stay deferred to keep the per-session schema cost small.
+export const CLAUDE_ALWAYS_LOAD_TOOLS: readonly string[] = ['batch_search', 'batch_read'];
+
 function withClaudeAlwaysLoad(tool: McpToolDefinition): McpToolDefinition {
-  if (tool.name !== 'batch_search') return tool;
+  if (!CLAUDE_ALWAYS_LOAD_TOOLS.includes(tool.name)) return tool;
   return {
     ...tool,
     _meta: {

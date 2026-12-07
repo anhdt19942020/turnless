@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { writeFileAtomic } from '../core/fs-utils.js';
-import { CLAUDE_ROUTING_INSTRUCTIONS_PREFIX } from '../mcp/create-server.js';
+import { CLAUDE_ALWAYS_LOAD_TOOLS, CLAUDE_ROUTING_INSTRUCTIONS_PREFIX } from '../mcp/create-server.js';
 import { renderRoutingRules } from '../rules/routing-rules.js';
 import {
   VERSION,
@@ -304,7 +304,7 @@ export async function doctor(opts: ClaudeAdapterOptions = {}): Promise<DoctorRes
         extraArgs: ['--claude'],
         expectInstructionsPrefix: CLAUDE_ROUTING_INSTRUCTIONS_PREFIX,
         forbidInstructionsSubstring: '[turnless workspace snapshot',
-        expectAlwaysLoadTools: ['batch_search'],
+        expectAlwaysLoadTools: CLAUDE_ALWAYS_LOAD_TOOLS,
       }),
     );
   } else {
