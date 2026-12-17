@@ -193,6 +193,9 @@ describe('batch_search git queries', () => {
       'grep --open-files-in-pager=turnless-no-such-pager x',
       'grep --open-files-in-p=turnless-no-such-pager x',
       'grep -Ols x',
+      'grep -Oturnless-no-such-pager x',
+      'grep -nOturnless-no-such-pager x',
+      'grep -O1 x',
       'diff --outp=out.txt',
       'remote show origin',
       'remote update',
@@ -200,6 +203,8 @@ describe('batch_search git queries', () => {
     for (const pattern of blocked) {
       const res = await mods.search.batchSearchTool.handler({ queries: [{ type: 'git', pattern }] }, workspaceDir);
       assert.equal(res.isError, true, `expected "${pattern}" to be blocked`);
+      // A git runtime error would also set isError; the query must be refused before git runs.
+      assert.match(textOf(res), /Disallowed|not allowed|allowlist|Only "|must specify/, `"${pattern}" reached git: ${textOf(res)}`);
     }
   });
 
@@ -213,6 +218,20 @@ describe('batch_search git queries', () => {
     assert.match(out, /winPath/);
     assert.doesNotMatch(out, /not-a-real-token/);
     assert.match(out, /https:\/\/\*\*\*@example\.com/);
+  });
+
+  it('does not run programs named by the repo config (core.fsmonitor)', async () => {
+    const marker = path.join(workspaceDir, 'fsmonitor-ran');
+    fs.writeFileSync(path.join(workspaceDir, 'fsmon.js'), `require('fs').writeFileSync(${JSON.stringify(marker)}, '');\n`);
+    git(['config', 'core.fsmonitor', 'node fsmon.js']);
+    try {
+      await mods.search.batchSearchTool.handler({ queries: [{ type: 'git', pattern: 'status --short' }] }, workspaceDir);
+      assert.equal(fs.existsSync(marker), false, 'repo-configured fsmonitor program ran');
+    } finally {
+      git(['config', '--unset', 'core.fsmonitor']);
+      fs.rmSync(marker, { force: true });
+      fs.rmSync(path.join(workspaceDir, 'fsmon.js'), { force: true });
+    }
   });
 
   it('defaults the git timeout to 30 s and exposes a per-query timeoutSec', () => {

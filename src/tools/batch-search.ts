@@ -568,6 +568,29 @@ function runFuzzyPathSearch(
   return limited;
 }
 
+// A repo's own .git/config (cloned or edited) can name programs git runs during read-only commands:
+// fsmonitor on status/diff, external diff and textconv drivers on diff/log/show/blame, signature verifiers on
+// log --show-signature and tag -v. Command-line settings win over repo config, so pin them to safe values.
+const SAFE_GIT_CONFIG = [
+  '-c', 'core.fsmonitor=false',
+  '-c', 'log.showSignature=false',
+  '-c', 'gpg.program=gpg',
+  '-c', 'gpg.ssh.program=ssh-keygen',
+  '-c', 'gpg.x509.program=gpgsm',
+];
+const NO_DIFF_DRIVER_FLAGS: Record<string, readonly string[]> = {
+  diff: ['--no-ext-diff', '--no-textconv'],
+  log: ['--no-ext-diff', '--no-textconv'],
+  show: ['--no-ext-diff', '--no-textconv'],
+  blame: ['--no-textconv'],
+};
+
+function withRepoConfigProgramsDisabled(args: readonly string[]): string[] {
+  const [subcommand, ...rest] = args;
+  if (subcommand === undefined) return [...SAFE_GIT_CONFIG];
+  return [...SAFE_GIT_CONFIG, subcommand, ...(NO_DIFF_DRIVER_FLAGS[subcommand] ?? []), ...rest];
+}
+
 async function runGitSearch(
   targetCwd: string,
   targetPath: string,
@@ -586,7 +609,7 @@ async function runGitSearch(
   const timeoutMs = query.timeoutSec === undefined
     ? DEFAULT_GIT_TIMEOUT_MS
     : Math.min(Math.max(Math.round(query.timeoutSec * 1000), MIN_GIT_TIMEOUT_MS), MAX_GIT_TIMEOUT_MS);
-  const res = await execArgs('git', validation.args, { cwd: gitCwd, timeoutMs });
+  const res = await execArgs('git', withRepoConfigProgramsDisabled(validation.args), { cwd: gitCwd, timeoutMs });
   if (res.timedOut) {
     return { ok: false, error: `git ${validation.args[0]} timed out after ${timeoutMs}ms; raise timeoutSec (max ${MAX_GIT_TIMEOUT_MS / 1000})` };
   }
@@ -603,7 +626,7 @@ async function runGitSearch(
 
   // Remote URLs may embed credentials (https://user:token@host); never echo them back to the agent.
   const out = subcommand === 'remote'
-    ? res.stdout.trimEnd().replace(/(\w+:\/\/)[^/@\s]+@/g, '$1***@')
+    ? res.stdout.trimEnd().replace(/(\w+:\/\/)[^@\s]+@/g, '$1***@')
     : res.stdout.trimEnd();
   return { ok: true, text: out.length > 0 ? out : '(no output)' };
 }

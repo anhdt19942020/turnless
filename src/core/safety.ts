@@ -362,8 +362,12 @@ function isAbbreviatedDangerousLongFlag(token: string): boolean {
 
 function expandFlagTokens(arg: string): string[] {
   const flagName = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
-  if (/^-[a-zA-Z]{2,}$/.test(flagName)) {
-    return flagName.slice(1).split('').map((ch) => `-${ch}`);
+  if (flagName.startsWith('--')) return [flagName];
+  // Short flags bundle and take attached values (`-nO/bin/sh`, `-O1`): every letter before the first
+  // non-letter is its own flag, so `-O` is caught whatever follows it.
+  const bundled = /^-([a-zA-Z]+)/.exec(flagName);
+  if (bundled) {
+    return bundled[1]!.split('').map((ch) => `-${ch}`);
   }
   return [flagName];
 }

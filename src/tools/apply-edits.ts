@@ -433,10 +433,15 @@ function composeEditReport(statusLine: string, diffs: string, verifySection: str
   return [`${statusLine}\n${diffText}`, verifyText].filter(Boolean).join('\n\n');
 }
 
+/** Keep the verify title and as much of the log's end as fits: the failing line is usually last. */
 function clipVerifyToBudget(verifySection: string, maxVerifyChars: number): string {
   if (verifySection.length <= maxVerifyChars) return verifySection;
-  const [title, ...rest] = verifySection.split('\n');
-  return `${title}\n${rest.join('\n').slice(-(maxVerifyChars - title!.length - 1))}`;
+  const newline = verifySection.indexOf('\n');
+  const title = newline === -1 ? verifySection : verifySection.slice(0, newline);
+  const log = newline === -1 ? '' : verifySection.slice(newline + 1);
+  const shownTitle = clipLongLine(title, Math.floor(maxVerifyChars / 2));
+  const logRoom = Math.max(0, maxVerifyChars - shownTitle.length - 1);
+  return logRoom === 0 ? shownTitle : `${shownTitle}\n${log.slice(-logRoom)}`;
 }
 
 function formatStatusLine(write: string, verify: string, rollback: string): string {

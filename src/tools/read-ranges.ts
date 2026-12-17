@@ -557,7 +557,9 @@ export const readRangesTool: McpToolDefinition = {
       }
 
       if (isWholeFileRequest(req)) {
-        blocks.push(formatWholeFileBlock(relPath, lines, maxChars - usedChars() - WHOLE_FILE_RESERVE_CHARS));
+        const isLastRequest = req === normalized.requests[normalized.requests.length - 1];
+        const reserve = isLastRequest ? 0 : WHOLE_FILE_RESERVE_CHARS;
+        blocks.push(formatWholeFileBlock(relPath, lines, maxChars - usedChars() - reserve));
       }
     }
 

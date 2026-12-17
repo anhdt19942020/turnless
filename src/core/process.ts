@@ -49,17 +49,17 @@ class BoundedOutput {
 
   append(chunk: Buffer): void {
     this.totalBytes += chunk.length;
-    const headRoom = this.headLimit - this.headBytes;
-    if (headRoom > 0) {
-      const headPart = chunk.subarray(0, headRoom);
+    const headRoom = Math.max(0, this.headLimit - this.headBytes);
+    const headPart = chunk.subarray(0, headRoom);
+    if (headPart.length > 0) {
       this.head.push(headPart);
       this.headBytes += headPart.length;
-      chunk = chunk.subarray(headPart.length);
     }
-    if (chunk.length === 0 || !this.keepsTail) return;
+    const rest = chunk.subarray(headPart.length);
+    if (rest.length === 0 || !this.keepsTail) return;
 
-    this.tail.push(chunk);
-    this.tailBytes += chunk.length;
+    this.tail.push(rest);
+    this.tailBytes += rest.length;
     while (this.tailBytes > this.tailLimit) {
       const first = this.tail[0]!;
       const excess = this.tailBytes - this.tailLimit;
