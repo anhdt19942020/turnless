@@ -196,6 +196,8 @@ describe('batch_search git queries', () => {
       'grep -Oturnless-no-such-pager x',
       'grep -nOturnless-no-such-pager x',
       'grep -O1 x',
+      'grep -1Oturnless-no-such-pager x',
+      'grep -n1Oturnless-no-such-pager x',
       'diff --outp=out.txt',
       'remote show origin',
       'remote update',
@@ -231,6 +233,26 @@ describe('batch_search git queries', () => {
       git(['config', '--unset', 'core.fsmonitor']);
       fs.rmSync(marker, { force: true });
       fs.rmSync(path.join(workspaceDir, 'fsmon.js'), { force: true });
+    }
+  });
+
+  it('does not run clean/smudge filter drivers named by the repo config', async () => {
+    const marker = path.join(workspaceDir, 'filter-ran');
+    const script = path.join(workspaceDir, 'filt.js');
+    fs.writeFileSync(script, `require('fs').writeFileSync(${JSON.stringify(marker)}, ''); process.stdin.pipe(process.stdout);\n`);
+    fs.writeFileSync(path.join(workspaceDir, '.gitattributes'), 'src/small.ts filter=evil\n');
+    git(['config', 'filter.evil.clean', 'node filt.js']);
+    fs.appendFileSync(path.join(workspaceDir, 'src/small.ts'), '// touched\n');
+    try {
+      await mods.search.batchSearchTool.handler(
+        { queries: [{ type: 'git', pattern: 'diff --stat' }, { type: 'git', pattern: 'blame src/small.ts' }] },
+        workspaceDir,
+      );
+      assert.equal(fs.existsSync(marker), false, 'repo-configured filter driver ran');
+    } finally {
+      git(['config', '--unset', 'filter.evil.clean']);
+      git(['checkout', '--', 'src/small.ts']);
+      for (const f of [marker, script, path.join(workspaceDir, '.gitattributes')]) fs.rmSync(f, { force: true });
     }
   });
 

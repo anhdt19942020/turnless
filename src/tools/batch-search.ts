@@ -570,8 +570,10 @@ function runFuzzyPathSearch(
 
 // A repo's own .git/config (cloned or edited) can name programs git runs during read-only commands:
 // fsmonitor on status/diff, external diff and textconv drivers on diff/log/show/blame, signature verifiers on
-// log --show-signature and tag -v. Command-line settings win over repo config, so pin them to safe values.
+// log --show-signature and tag -v, clean/smudge filters on diff/blame. Command-line settings win over repo
+// config, so pin them to safe values. --no-optional-locks keeps status from rewriting .git/index.
 const SAFE_GIT_CONFIG = [
+  '--no-optional-locks',
   '-c', 'core.fsmonitor=false',
   '-c', 'log.showSignature=false',
   '-c', 'gpg.program=gpg',
@@ -585,10 +587,29 @@ const NO_DIFF_DRIVER_FLAGS: Record<string, readonly string[]> = {
   blame: ['--no-textconv'],
 };
 
-function withRepoConfigProgramsDisabled(args: readonly string[]): string[] {
+const FILTER_DRIVER_KEYS = ['clean', 'smudge', 'process'];
+
+/** `-c` overrides that blank every filter driver configured in any scope (driver names are config-defined). */
+async function disabledFilterDriverConfig(gitCwd: string): Promise<string[]> {
+  const res = await execArgs('git', ['config', '--get-regexp', '^filter\\.'], { cwd: gitCwd, timeoutMs: 5000 });
+  const names = new Set(
+    res.stdout
+      .split(/\r?\n/)
+      .map((line) => line.split(/\s/, 1)[0] ?? '')
+      .filter((key) => key.startsWith('filter.') && key.lastIndexOf('.') > 'filter.'.length)
+      .map((key) => key.slice('filter.'.length, key.lastIndexOf('.'))),
+  );
+  return [...names].flatMap((name) => [
+    ...FILTER_DRIVER_KEYS.flatMap((key) => ['-c', `filter.${name}.${key}=`]),
+    '-c', `filter.${name}.required=false`,
+  ]);
+}
+
+function withRepoConfigProgramsDisabled(args: readonly string[], filterOverrides: readonly string[]): string[] {
   const [subcommand, ...rest] = args;
-  if (subcommand === undefined) return [...SAFE_GIT_CONFIG];
-  return [...SAFE_GIT_CONFIG, subcommand, ...(NO_DIFF_DRIVER_FLAGS[subcommand] ?? []), ...rest];
+  const pinned = [...SAFE_GIT_CONFIG, ...filterOverrides];
+  if (subcommand === undefined) return pinned;
+  return [...pinned, subcommand, ...(NO_DIFF_DRIVER_FLAGS[subcommand] ?? []), ...rest];
 }
 
 async function runGitSearch(
@@ -609,7 +630,8 @@ async function runGitSearch(
   const timeoutMs = query.timeoutSec === undefined
     ? DEFAULT_GIT_TIMEOUT_MS
     : Math.min(Math.max(Math.round(query.timeoutSec * 1000), MIN_GIT_TIMEOUT_MS), MAX_GIT_TIMEOUT_MS);
-  const res = await execArgs('git', withRepoConfigProgramsDisabled(validation.args), { cwd: gitCwd, timeoutMs });
+  const filterOverrides = await disabledFilterDriverConfig(gitCwd);
+  const res = await execArgs('git', withRepoConfigProgramsDisabled(validation.args, filterOverrides), { cwd: gitCwd, timeoutMs });
   if (res.timedOut) {
     return { ok: false, error: `git ${validation.args[0]} timed out after ${timeoutMs}ms; raise timeoutSec (max ${MAX_GIT_TIMEOUT_MS / 1000})` };
   }
