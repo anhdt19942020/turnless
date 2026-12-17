@@ -315,20 +315,20 @@ function formatRangeBlock(
   rawStart: number,
   rawEnd: number,
   label?: string,
-): string {
+): ReadBlock {
   const totalLines = lines.length;
   const labelSuffix = label ? ` (${label})` : '';
   if (totalLines === 0) {
-    return `=== ${relPath}:${rawStart}-${rawEnd}${labelSuffix} ===\n[out of bounds: file is empty (0 lines)]`;
+    return { text: `=== ${relPath}:${rawStart}-${rawEnd}${labelSuffix} ===\n[out of bounds: file is empty (0 lines)]` };
   }
 
   if (rawEnd < rawStart) {
-    return `=== ${relPath}:${rawStart}-${rawEnd}${labelSuffix} ===\n[invalid range: end (${rawEnd}) is less than start (${rawStart})]`;
+    return { text: `=== ${relPath}:${rawStart}-${rawEnd}${labelSuffix} ===\n[invalid range: end (${rawEnd}) is less than start (${rawStart})]` };
   }
 
   const start = Math.max(1, rawStart);
   if (start > totalLines) {
-    return `=== ${relPath}:${rawStart}-${rawEnd} (of ${totalLines} lines)${labelSuffix} ===\n[out of bounds: requested start line ${start} > total lines ${totalLines}]`;
+    return { text: `=== ${relPath}:${rawStart}-${rawEnd} (of ${totalLines} lines)${labelSuffix} ===\n[out of bounds: requested start line ${start} > total lines ${totalLines}]` };
   }
 
   const clampedEnd = Math.min(rawEnd, totalLines);
@@ -343,22 +343,26 @@ function formatRangeBlock(
     formattedLines.push(`${num} | ${lines[ln - 1] ?? ''}`);
   }
 
-  return `=== ${relPath}:${start}-${clampedEnd}${clampedNote}${labelSuffix} ===\n${formattedLines.join('\n')}`;
+  return {
+    text: `=== ${relPath}:${start}-${clampedEnd}${clampedNote}${labelSuffix} ===\n${formattedLines.join('\n')}`,
+    source: { relPath, firstLine: start, endLine: clampedEnd, lastLineInText: clampedEnd },
+  };
 }
 
 /**
  * Render a whole file within `budgetChars`. When it does not fit, show the leading lines that do and name the
  * exact range to read next, so a path-only read never fails and never silently drops the rest.
  */
-function formatWholeFileBlock(relPath: string, lines: string[], budgetChars: number): string | undefined {
+function formatWholeFileBlock(relPath: string, lines: string[], budgetChars: number): ReadBlock | undefined {
   const totalLines = lines.length;
-  if (totalLines === 0) return `=== ${relPath} (0 lines) ===\n[empty file]`;
+  if (totalLines === 0) return { text: `=== ${relPath} (0 lines) ===\n[empty file]` };
+  const sourceShowing = (lastLineInText: number): BlockSource => ({ relPath, firstLine: 1, endLine: totalLines, lastLineInText });
 
   const width = String(totalLines).length;
   const numbered = lines.map((line, i) => `${String(i + 1).padStart(width, ' ')} | ${line}`);
   const fullHeader = `=== ${relPath}:1-${totalLines} (whole file, ${totalLines} lines) ===`;
   const fullBlock = `${fullHeader}\n${numbered.join('\n')}`;
-  if (fullBlock.length <= budgetChars) return fullBlock;
+  if (fullBlock.length <= budgetChars) return { text: fullBlock, source: sourceShowing(totalLines) };
 
   const hintFor = (next: number): string =>
     `[file continues: lines ${next}-${totalLines} not shown; read next with specs: ["${relPath}:${next}-${totalLines}"]]`;
@@ -375,32 +379,29 @@ function formatWholeFileBlock(relPath: string, lines: string[], budgetChars: num
   // A first line longer than the whole budget would otherwise make the hint point back at line 1 forever.
   if (shown === 0) {
     const clipped = clipLongLine(numbered[0]!, Math.max(MIN_CLIPPED_LINE_CHARS, budgetChars - fixedChars));
-    return [headerFor(1), clipped, ...(totalLines > 1 ? [hintFor(2)] : [])].join('\n');
+    return { text: [headerFor(1), clipped, ...(totalLines > 1 ? [hintFor(2)] : [])].join('\n'), source: sourceShowing(1) };
   }
   const body = numbered.slice(0, shown).join('\n');
-  return [headerFor(shown), body, hintFor(shown + 1)].join('\n');
+  return { text: [headerFor(shown), body, hintFor(shown + 1)].join('\n'), source: sourceShowing(shown) };
+}
+
+interface BlockSource {
+  relPath: string;
+  firstLine: number;
+  // Last line the request stands for; a whole-file head shows 1-K of N and still stands for N.
+  endLine: number;
+  // Last numbered line in `text`, which runs consecutively from `firstLine`.
+  lastLineInText: number;
 }
 
 interface ReadBlock {
   text: string;
-  // Last line the block stands for when its header does not say it (a whole-file head shows 1-K of N).
-  endLine?: number;
-}
-
-const HEADER_RANGE_RE = /^=== (.*):(\d+)-(\d+)[ (]/;
-const NUMBERED_LINE_RE = /^\s*(\d+) \| /;
-
-/** The file and line range a block shows, or undefined for error and notice blocks that have no lines. */
-function blockSource(block: ReadBlock): { relPath: string; firstLine: number; endLine: number } | undefined {
-  const lines = block.text.split('\n');
-  const header = HEADER_RANGE_RE.exec(lines[0] ?? '');
-  const firstNumbered = lines.slice(1).map((line) => NUMBERED_LINE_RE.exec(line)).find((m) => m !== null);
-  if (!header || !firstNumbered) return undefined;
-  return { relPath: header[1]!, firstLine: Number(firstNumbered[1]), endLine: block.endLine ?? Number(header[3]) };
+  // Absent for error and notice blocks, which have no lines to read again.
+  source?: BlockSource;
 }
 
 function resumeSpec(block: ReadBlock): string | undefined {
-  const source = blockSource(block);
+  const source = block.source;
   return source && `${source.relPath}:${source.firstLine}-${source.endLine}`;
 }
 
@@ -409,11 +410,12 @@ function fitsBudget(text: string, maxChars: number, maxBytes: number): boolean {
 }
 
 /**
- * One closing line naming every block that was not shown. When the full list does not fit, it lists what fits
- * and counts the rest, so nothing disappears without a trace. Undefined when not even the count fits.
+ * One closing line naming blocks that were not shown. It lists at most MAX_FILE_REQUESTS specs, the most one
+ * batch_read call accepts, so the list can be passed back as is; the rest, and anything the budget cannot list,
+ * is counted. Undefined when not even the count fits.
  */
 function readNextLine(pending: readonly (string | undefined)[], maxChars: number, maxBytes: number): string | undefined {
-  const specs = pending.filter((spec): spec is string => spec !== undefined);
+  const specs = pending.filter((spec): spec is string => spec !== undefined).slice(0, MAX_FILE_REQUESTS);
   for (let listed = specs.length; listed >= 0; listed--) {
     const notListed = pending.length - listed;
     const list = listed > 0 ? `read next with specs: ${JSON.stringify(specs.slice(0, listed))}` : '';
@@ -426,14 +428,24 @@ function readNextLine(pending: readonly (string | undefined)[], maxChars: number
   return undefined;
 }
 
+/** Shorten one line until it fits both limits; undefined when even the shortest clip does not. */
+function clipLineToBudget(line: string, maxChars: number, maxBytes: number): string | undefined {
+  for (let limit = maxChars; limit >= MIN_CLIPPED_LINE_CHARS; limit = Math.floor(limit * 0.8)) {
+    const clipped = clipLongLine(line, limit);
+    if (fitsBudget(clipped, maxChars, maxBytes)) return clipped;
+  }
+  return undefined;
+}
+
 /** Cut a block at a line boundary; undefined when not even its header and one (clipped) line fit. */
 function cutBlock(block: ReadBlock, maxChars: number, maxBytes: number): { text: string; nextLine: number } | undefined {
-  const source = blockSource(block);
+  const source = block.source;
   if (!source) return undefined;
   const lines = block.text.split('\n');
+  const header = lines[0]!;
   let kept = 1;
-  let keptChars = lines[0]!.length;
-  let keptBytes = Buffer.byteLength(lines[0]!, 'utf8');
+  let keptChars = header.length;
+  let keptBytes = Buffer.byteLength(header, 'utf8');
   while (kept < lines.length) {
     const nextChars = keptChars + 1 + lines[kept]!.length;
     const nextBytes = keptBytes + 1 + Buffer.byteLength(lines[kept]!, 'utf8');
@@ -444,14 +456,11 @@ function cutBlock(block: ReadBlock, maxChars: number, maxBytes: number): { text:
   }
   if (kept === 1) {
     // A first line longer than the room: clip it so the next read starts after it instead of at it again.
-    const room = maxChars - lines[0]!.length - 1;
-    if (room < MIN_CLIPPED_LINE_CHARS) return undefined;
-    const text = `${lines[0]}\n${clipLongLine(lines[1]!, room)}`;
-    return fitsBudget(text, maxChars, maxBytes) ? { text, nextLine: source.firstLine + 1 } : undefined;
+    const clipped = clipLineToBudget(lines[1]!, maxChars - header.length - 1, maxBytes - keptBytes - 1);
+    return clipped === undefined ? undefined : { text: `${header}\n${clipped}`, nextLine: source.firstLine + 1 };
   }
-  const lastShown = lines.slice(1, kept).map((line) => NUMBERED_LINE_RE.exec(line)).filter((m) => m !== null).at(-1);
-  if (!lastShown) return undefined;
-  return { text: lines.slice(0, kept).join('\n'), nextLine: Number(lastShown[1]) + 1 };
+  const numberedLinesKept = Math.min(kept - 1, source.lastLineInText - source.firstLine + 1);
+  return { text: lines.slice(0, kept).join('\n'), nextLine: source.firstLine + numberedLinesKept };
 }
 
 /**
@@ -492,14 +501,15 @@ function composeWithinBudget(blocks: readonly ReadBlock[], unreadSpecs: readonly
       continue;
     }
     // Keep room for the closing line with this block's resume spec at its longest, then cut the block into the rest.
-    const source = blockSource(block);
+    const source = block.source;
     const longestResume = source && `${source.relPath}:${source.endLine}-${source.endLine}`;
     const closing = readNextLine([longestResume, ...rest], maxChars, HARD_MAX_BYTES) ?? '';
     const room = roomAfter(closing);
     const cut = cutBlock(block, room.chars, room.bytes);
     if (cut && source) {
       show(cut.text);
-      pending = [`${source.relPath}:${cut.nextLine}-${source.endLine}`, ...rest];
+      // A clipped last line leaves nothing after it to read; listing it again would loop.
+      pending = cut.nextLine > source.endLine ? rest : [`${source.relPath}:${cut.nextLine}-${source.endLine}`, ...rest];
     }
     break;
   }
@@ -515,7 +525,7 @@ function resolveSymbolBlock(
   lines: string[],
   indexed: IndexedSymbol[],
   query: string,
-): string {
+): ReadBlock {
   const matches = indexed.filter((s) => s.baseName === query || s.qualifiedName === query);
 
   if (matches.length === 1) {
@@ -533,18 +543,18 @@ function resolveSymbolBlock(
     const candidates = matches
       .map((m) => `${m.entry.kind} ${m.qualifiedName} [${m.entry.startLine}-${m.entry.endLine}]`)
       .join(', ');
-    return `=== ${relPath} (symbol: ${query}) ===\n[ambiguous symbol "${query}": ${matches.length} matches — ${candidates}; specify qualified name (e.g. "Class.method") or explicit ranges]`;
+    return { text: `=== ${relPath} (symbol: ${query}) ===\n[ambiguous symbol "${query}": ${matches.length} matches — ${candidates}; specify qualified name (e.g. "Class.method") or explicit ranges]` };
   }
 
   if (indexed.length === 0) {
-    return `=== ${relPath} (symbol: ${query}) ===\n[symbol "${query}" not found (no symbols detected in ${lang})]`;
+    return { text: `=== ${relPath} (symbol: ${query}) ===\n[symbol "${query}" not found (no symbols detected in ${lang})]` };
   }
 
   const suggestions = findClosestSymbols(query, indexed);
   const hint = suggestions.length > 0
     ? `; closest: ${suggestions.map((s) => `${s.qualifiedName} [${s.entry.startLine}-${s.entry.endLine}]`).join(', ')}`
     : '';
-  return `=== ${relPath} (symbol: ${query}) ===\n[symbol "${query}" not found in ${relPath}${hint}]`;
+  return { text: `=== ${relPath} (symbol: ${query}) ===\n[symbol "${query}" not found in ${relPath}${hint}]` };
 }
 
 export const readRangesTool: McpToolDefinition = {
@@ -679,12 +689,12 @@ export const readRangesTool: McpToolDefinition = {
         const parsedOutline = parseFileOutline(absPath, text, lines);
         const indexed = indexOutlineSymbols(parsedOutline.entries);
         for (const sym of req.symbols) {
-          blocks.push({ text: resolveSymbolBlock(relPath, parsedOutline.lang, lines, indexed, sym) });
+          blocks.push(resolveSymbolBlock(relPath, parsedOutline.lang, lines, indexed, sym));
         }
       }
 
       for (const [start, end] of req.ranges) {
-        blocks.push({ text: formatRangeBlock(relPath, lines, start, end) });
+        blocks.push(formatRangeBlock(relPath, lines, start, end));
       }
 
       if (isWholeFileRequest(req)) {
@@ -694,7 +704,7 @@ export const readRangesTool: McpToolDefinition = {
         if (block === undefined) {
           unreadSpecs.push(`${relPath}:1-${lines.length}`);
         } else {
-          blocks.push({ text: block, endLine: lines.length });
+          blocks.push(block);
         }
       }
     }

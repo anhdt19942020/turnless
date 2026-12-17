@@ -508,6 +508,62 @@ describe('output budget includes the footer', () => {
     }
   });
 
+  // Follow the read-next specs the way an agent would; every round must fit and the chain must end.
+  async function followReadNext(firstArgs, maxChars, maxRounds = 6) {
+    let args = firstArgs;
+    for (let round = 0; round < maxRounds; round++) {
+      const res = await mods.read.readRangesTool.handler({ ...args, maxChars }, workspaceDir);
+      const out = textOf(res);
+      assert.notEqual(res.isError, true, `round ${round} rejected: ${out.slice(0, 300)}`);
+      assert.ok(out.length <= maxChars, `round ${round}: ${out.length} chars`);
+      assert.ok(Buffer.byteLength(out, 'utf8') <= 65536, `round ${round}: ${Buffer.byteLength(out, 'utf8')} bytes`);
+      const specs = [...out.matchAll(/read next with specs: (\[[^\]]*\])/g)].flatMap((m) => JSON.parse(m[1]));
+      for (const spec of specs) {
+        const [, start, end] = /:(\d+)-(\d+)$/.exec(spec) ?? [];
+        assert.ok(Number(start) <= Number(end), `reversed range in ${spec}`);
+      }
+      if (specs.length === 0) return round;
+      assert.notDeepEqual(specs, args.specs, `round ${round} points back at the same specs`);
+      args = { specs };
+    }
+    assert.fail(`read-next chain did not end within ${maxRounds} rounds`);
+  }
+
+  it('a single line of 23,000 3-byte characters stays under the byte cap and the read-next chain ends', async () => {
+    fs.writeFileSync(path.join(workspaceDir, 'src/cjk-line.txt'), '中'.repeat(23000));
+    try {
+      await followReadNext({ path: 'src/cjk-line.txt' }, 32000);
+      await followReadNext({ specs: ['src/cjk-line.txt:1-1'] }, 32000);
+    } finally {
+      fs.rmSync(path.join(workspaceDir, 'src/cjk-line.txt'), { force: true });
+    }
+  });
+
+  it('a single 5,000-char ASCII line never yields a reversed range', async () => {
+    fs.writeFileSync(path.join(workspaceDir, 'src/ascii-line.txt'), 'a'.repeat(5000));
+    try {
+      await followReadNext({ path: 'src/ascii-line.txt' }, 300);
+      await followReadNext({ specs: ['src/ascii-line.txt:1-1'] }, 300);
+    } finally {
+      fs.rmSync(path.join(workspaceDir, 'src/ascii-line.txt'), { force: true });
+    }
+  });
+
+  it('with more than 40 blocks not shown, the listed specs are accepted by batch_read', async () => {
+    // 60 blocks far larger than the budget: the first is cut and the other 59 compete for the closing list.
+    const wholeRanges = Array.from({ length: 30 }, () => '1-400').join(',');
+    const res = await mods.read.readRangesTool.handler(
+      { specs: [`src/big.ts:${wholeRanges}`, `src/big.ts:${wholeRanges}`], maxChars: 3000 },
+      workspaceDir,
+    );
+    const out = textOf(res);
+    assert.ok(out.length <= 3000, `got ${out.length}`);
+    assert.match(out, /more block\(s\) not shown/);
+    const specs = JSON.parse(/read next with specs: (\[[^\]]*\])/.exec(out)[1]);
+    const again = await mods.read.readRangesTool.handler({ specs, maxChars: 32000 }, workspaceDir);
+    assert.notEqual(again.isError, true, textOf(again).slice(0, 300));
+  });
+
   it('a tool response respects a small maxChars', async () => {
     const res = await mods.read.readRangesTool.handler({ specs: ['src/big.ts:1-400'], maxChars: 300 }, workspaceDir);
     assert.ok(textOf(res).length <= 300, `got ${textOf(res).length}`);
