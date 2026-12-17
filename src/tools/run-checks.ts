@@ -1,5 +1,5 @@
-import { capOutput } from '../core/budget.js';
-import { execCommand, type ExecResult } from '../core/process.js';
+import { capOutput, clampMaxChars, clipKeepingTitleAndTail, clipLongLine } from '../core/budget.js';
+import { describeTruncation, execCommand, type ExecResult } from '../core/process.js';
 import { checkCommandSafety, resolveRootCwd, resolveSafePath } from '../core/safety.js';
 import type { McpToolDefinition, ToolCallResult, ToolHandlerContext } from '../mcp/server.js';
 
@@ -25,6 +25,8 @@ const DEFAULT_TIMEOUT_SEC = 60;
 const MIN_TIMEOUT_MS = 50;
 const MAX_TIMEOUT_MS = 300_000;
 const COMPACT_FAILURE_TAIL_LINES = 20;
+// 20 tail lines at this width stay well inside the default 8000-char budget.
+const MAX_FAILURE_LINE_CHARS = 300;
 
 function errorResult(message: string): ToolCallResult {
   return {
@@ -48,7 +50,8 @@ function toTimeoutMs(rawSec: unknown, fallbackMs: number): { ok: true; ms: numbe
 
 function formatCompactFailure(name: string, res: ExecResult): string {
   const status = res.timedOut ? `TIMED OUT` : `exit=${res.exitCode ?? 'null'}`;
-  const header = `[FAIL] ${name} (${status}, ${res.durationMs}ms)`;
+  const truncation = describeTruncation(res);
+  const header = `[FAIL] ${name} (${status}, ${res.durationMs}ms)${truncation ? `\n${truncation}` : ''}`;
   const combined = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join('\n');
   if (combined.length === 0) return header;
 
@@ -59,7 +62,7 @@ function formatCompactFailure(name: string, res: ExecResult): string {
     ? tailLines
     : [...new Set([...errorLines.slice(-8), ...tailLines.slice(-12)])];
 
-  return `${header}\n${selected.join('\n')}`;
+  return `${header}\n${selected.map((line) => clipLongLine(line, MAX_FAILURE_LINE_CHARS)).join('\n')}`;
 }
 
 function formatFullEntry(name: string, res: ExecResult): string {
@@ -69,6 +72,8 @@ function formatFullEntry(name: string, res: ExecResult): string {
     ? `${res.durationMs}ms`
     : `${res.timedOut ? 'TIMED OUT' : `exit=${res.exitCode ?? 'null'}`}, ${res.durationMs}ms`;
   const lines = [`[${tag}] ${name} (${meta})`];
+  const truncation = describeTruncation(res);
+  if (truncation) lines.push(truncation);
   if (res.stdout.trim().length > 0) {
     lines.push(`stdout:\n${res.stdout.trimEnd()}`);
   }
@@ -76,6 +81,14 @@ function formatFullEntry(name: string, res: ExecResult): string {
     lines.push(`stderr:\n${res.stderr.trimEnd()}`);
   }
   return lines.join('\n');
+}
+
+/** Share the budget across full entries, cutting each from its middle so every command's last lines survive. */
+function fitFullEntries(entries: readonly string[], budgetChars: number): readonly string[] {
+  const separators = entries.length - 1;
+  if (entries.join('\n').length <= budgetChars) return entries;
+  const share = Math.max(0, Math.floor((budgetChars - separators) / entries.length));
+  return entries.map((entry) => clipKeepingTitleAndTail(entry, share));
 }
 
 export const runChecksTool: McpToolDefinition = {
@@ -251,7 +264,11 @@ export const runChecksTool: McpToolDefinition = {
     }
 
     const failedCount = tasks.length - passedCount;
-    const summary = `Checks: ${passedCount}/${tasks.length} passed (${failedCount} failed, ${wallMs}ms wall)\n${formatted.join('\n')}`;
+    const header = `Checks: ${passedCount}/${tasks.length} passed (${failedCount} failed, ${wallMs}ms wall)`;
+    const entries = outputMode === 'full'
+      ? fitFullEntries(formatted, clampMaxChars(maxChars) - header.length - 1)
+      : formatted;
+    const summary = `${header}\n${entries.join('\n')}`;
     const capped = capOutput(summary, maxChars);
 
     return {

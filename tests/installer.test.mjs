@@ -150,7 +150,7 @@ describe('turnless installer, CLI, hooks, and host adapters', () => {
   it('supports CLI --version, --help, snapshot, and fails cleanly on invalid arguments', async () => {
     const ver = await runCli(['--version']);
     assert.equal(ver.exitCode, 0);
-    assert.equal(ver.stdout.trim(), '0.2.3');
+    assert.equal(ver.stdout.trim(), '0.2.4');
 
     const help = await runCli(['--help']);
     assert.equal(help.exitCode, 0);

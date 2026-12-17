@@ -996,6 +996,8 @@ function parseHtmlOutline(lines: string[]): OutlineEntry[] {
   return entries;
 }
 
+const UNKNOWN_LANG = 'unknown';
+
 function detectLanguageAndParse(filePath: string, text: string, lines: string[]): { lang: string; entries: OutlineEntry[] } {
   const ext = path.extname(filePath).toLowerCase();
   switch (ext) {
@@ -1040,7 +1042,7 @@ function detectLanguageAndParse(filePath: string, text: string, lines: string[])
     case '.htm':
       return { lang: 'html', entries: parseHtmlOutline(lines) };
     default:
-      return { lang: 'unknown', entries: [] };
+      return { lang: UNKNOWN_LANG, entries: [] };
   }
 }
 
@@ -1109,19 +1111,19 @@ export const outlineTool: McpToolDefinition = {
     }
     const targetCwd = rootRes.cwd;
 
-    let hasSafetyError = false;
+    let hasFileError = false;
     const sections: string[] = [];
 
     for (const rawPath of rawPaths) {
       if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
-        hasSafetyError = true;
+        hasFileError = true;
         sections.push('=== invalid path ===\n[error] Path must be a non-empty string');
         continue;
       }
 
       const safePath = resolveSafePath(targetCwd, rawPath);
       if (!safePath.ok) {
-        hasSafetyError = true;
+        hasFileError = true;
         sections.push(`=== ${rawPath} ===\n[error] ${safePath.error}`);
         continue;
       }
@@ -1130,12 +1132,14 @@ export const outlineTool: McpToolDefinition = {
       const relPath = safePath.relative;
 
       if (!fs.existsSync(absPath)) {
+        hasFileError = true;
         sections.push(`=== ${relPath} ===\n[error] File not found`);
         continue;
       }
 
       const stat = fs.statSync(absPath);
       if (!stat.isFile()) {
+        hasFileError = true;
         sections.push(`=== ${relPath} ===\n[error] Not a regular file`);
         continue;
       }
@@ -1156,6 +1160,12 @@ export const outlineTool: McpToolDefinition = {
       const { lang, entries } = detectLanguageAndParse(absPath, text, lines);
       const header = `=== ${relPath} (${lines.length} lines, ${lang}) ===`;
 
+      if (lang === UNKNOWN_LANG) {
+        const ext = path.extname(absPath) || '(no extension)';
+        sections.push(`${header}\n(unsupported file type: no outline parser for ${ext}; use batch_read instead)`);
+        continue;
+      }
+
       if (entries.length === 0) {
         sections.push(`${header}\n(no symbols found)`);
         continue;
@@ -1172,7 +1182,7 @@ export const outlineTool: McpToolDefinition = {
     const capped = capOutput(sections.join('\n\n'), maxChars);
     return {
       content: [{ type: 'text', text: capped.text }],
-      ...(hasSafetyError ? { isError: true } : {}),
+      ...(hasFileError ? { isError: true } : {}),
     };
   },
 };

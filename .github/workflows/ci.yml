@@ -29,6 +29,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # batch_search uses ripgrep when it is on PATH; the rg output test is skipped without it.
+      - name: Install ripgrep
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get install -y ripgrep ;;
+            macOS) brew install ripgrep ;;
+            Windows) choco install ripgrep -y --no-progress ;;
+          esac
+
       - name: Verify zero runtime dependencies
         run: node -e "const pkg = require('./package.json'); if (Object.keys(pkg.dependencies || {}).length > 0) { console.error('Runtime dependencies must remain empty'); process.exit(1); }"
 

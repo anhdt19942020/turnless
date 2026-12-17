@@ -21,6 +21,7 @@ interface SearchQueryInput {
   contextLines?: number;
   maxResults?: number;
   sortBy?: SortBy;
+  timeoutSec?: number;
 }
 
 interface SearchFileItem extends WalkFileEntry {
@@ -34,6 +35,9 @@ const MAX_QUERIES = 20;
 const DEFAULT_MAX_RESULTS = 40;
 const MAX_ALLOWED_RESULTS = 200;
 const MAX_CONTEXT_LINES = 10;
+export const DEFAULT_GIT_TIMEOUT_MS = 30_000;
+const MIN_GIT_TIMEOUT_MS = 1_000;
+const MAX_GIT_TIMEOUT_MS = 120_000;
 const MAX_SEARCH_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_DISPLAY_LINE_CHARS = 500;
 
@@ -418,7 +422,8 @@ async function tryRgSearch(
     return { usedRg: false, lines: [] };
   }
 
-  const rgArgs = ['--no-heading', '--color', 'never'];
+  // rg prints Windows paths with `\`; --path-separator fixes only the path so code content keeps its backslashes.
+  const rgArgs = ['--no-heading', '--color', 'never', '--path-separator', '/'];
   if (query.type === 'text') rgArgs.push('-F');
   if (!caseSensitive) rgArgs.push('-i');
   if (query.glob) rgArgs.push('-g', query.glob);
@@ -428,7 +433,8 @@ async function tryRgSearch(
   } else if (outputMode === 'count') {
     rgArgs.push('-c');
   } else {
-    rgArgs.push('-n', '-H');
+    // --null ends each path with NUL, so a ':' or '-' in a file name is never read as the line separator.
+    rgArgs.push('-n', '-H', '--null');
     if (contextLines > 0) {
       rgArgs.push('-C', String(contextLines));
     }
@@ -443,7 +449,7 @@ async function tryRgSearch(
 
   const rawLines = res.stdout
     .split(/\r?\n/)
-    .map((l) => l.replace(/\\/g, '/').replace(/^\.\//, ''))
+    .map((l) => l.replace(/^\.\//, ''))
     .filter((l) => l.length > 0);
 
   if (outputMode === 'files_with_matches' || outputMode === 'count') {
@@ -453,14 +459,31 @@ async function tryRgSearch(
   const capped: string[] = [];
   let matchCount = 0;
   for (const line of rawLines) {
-    const isMatchLine = /^[^:]+:\d+:/.test(line);
-    if (isMatchLine) {
+    const formatted = formatRgContentLine(line);
+    if (formatted.isMatch) {
       if (matchCount >= maxResults) break;
       matchCount++;
     }
-    capped.push(truncateLine(line));
+    capped.push(formatted.text);
   }
   return { usedRg: true, lines: capped };
+}
+
+const RG_LINE_AFTER_PATH_RE = /^(\d+)([:-])(.*)$/;
+
+/**
+ * Render one `rg -n --null` line exactly like the built-in search (`path:12: text`, context `path-11- text`), so
+ * results read the same whether or not rg is installed. Group separators (`--`) pass through unchanged.
+ */
+function formatRgContentLine(line: string): { text: string; isMatch: boolean } {
+  const nul = line.indexOf('\0');
+  const parsed = nul === -1 ? null : RG_LINE_AFTER_PATH_RE.exec(line.slice(nul + 1));
+  if (!parsed) return { text: truncateLine(line.replace(/\0/g, ':')), isMatch: false };
+  const [, lineNumber, separator, content] = parsed;
+  return {
+    text: `${line.slice(0, nul)}${separator}${lineNumber}${separator} ${truncateLine(content ?? '')}`,
+    isMatch: separator === ':',
+  };
 }
 
 function runGlobSearch(
@@ -563,6 +586,73 @@ function runFuzzyPathSearch(
   return limited;
 }
 
+// A repo's own .git/config (cloned or edited) can name programs git runs during read-only commands:
+// fsmonitor on status/diff, external diff and textconv drivers on diff/log/show/blame, signature verifiers on
+// log --show-signature and tag -v, clean/smudge filters on diff/blame. Command-line settings win over repo
+// config, so pin them to safe values. --no-optional-locks keeps status from rewriting .git/index.
+const SAFE_GIT_CONFIG = [
+  '--no-optional-locks',
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'log.showSignature=false',
+  '-c', 'gpg.program=gpg',
+  '-c', 'gpg.ssh.program=ssh-keygen',
+  '-c', 'gpg.x509.program=gpgsm',
+];
+const NO_DIFF_DRIVER_FLAGS: Record<string, readonly string[]> = {
+  diff: ['--no-ext-diff', '--no-textconv'],
+  log: ['--no-ext-diff', '--no-textconv'],
+  show: ['--no-ext-diff', '--no-textconv'],
+  blame: ['--no-textconv'],
+};
+// `stash list|show` accept diff options after their own subcommand word.
+const STASH_DIFF_DRIVER_FLAGS = ['--no-ext-diff', '--no-textconv'];
+// Partial clones would otherwise fetch missing objects, running transport programs from config.
+const SAFE_GIT_ENV = { GIT_NO_LAZY_FETCH: '1' };
+
+const FILTER_DRIVER_KEYS = ['clean', 'smudge', 'process'];
+
+// `git config --get-regexp` exits 1 when no key matches.
+const CONFIG_NO_MATCH_EXIT_CODE = 1;
+
+/**
+ * `-c` overrides that blank every filter driver configured in any scope (driver names are config-defined).
+ * Fails closed: a partial list would leave some drivers enabled, so an unreadable config refuses the query.
+ */
+async function disabledFilterDriverConfig(gitCwd: string): Promise<{ ok: true; overrides: string[] } | { ok: false; error: string }> {
+  const res = await execArgs('git', ['config', '--get-regexp', '^filter\\.'], { cwd: gitCwd, timeoutMs: 5000, env: SAFE_GIT_ENV });
+  if (res.failedToStart || res.timedOut || res.truncated) {
+    return { ok: false, error: 'Refusing git query: could not read the repo filter-driver config in full' };
+  }
+  if (res.exitCode === CONFIG_NO_MATCH_EXIT_CODE) return { ok: true, overrides: [] };
+  if (res.exitCode !== 0) {
+    return { ok: false, error: `Refusing git query: reading the repo filter-driver config failed: ${res.stderr.trim() || `exit ${res.exitCode}`}` };
+  }
+  const names = new Set(
+    res.stdout
+      .split(/\r?\n/)
+      .map((line) => line.split(/\s/, 1)[0] ?? '')
+      .filter((key) => key.startsWith('filter.') && key.lastIndexOf('.') > 'filter.'.length)
+      .map((key) => key.slice('filter.'.length, key.lastIndexOf('.'))),
+  );
+  const overrides = [...names].flatMap((name) => [
+    ...FILTER_DRIVER_KEYS.flatMap((key) => ['-c', `filter.${name}.${key}=`]),
+    '-c', `filter.${name}.required=false`,
+  ]);
+  return { ok: true, overrides };
+}
+
+function withRepoConfigProgramsDisabled(args: readonly string[], filterOverrides: readonly string[]): string[] {
+  const [subcommand, ...rest] = args;
+  const pinned = [...SAFE_GIT_CONFIG, ...filterOverrides];
+  if (subcommand === undefined) return pinned;
+  if (subcommand === 'stash') {
+    const [stashSub, ...stashRest] = rest;
+    return [...pinned, subcommand, ...(stashSub === undefined ? [] : [stashSub, ...STASH_DIFF_DRIVER_FLAGS]), ...stashRest];
+  }
+  return [...pinned, subcommand, ...(NO_DIFF_DRIVER_FLAGS[subcommand] ?? []), ...rest];
+}
+
 async function runGitSearch(
   targetCwd: string,
   targetPath: string,
@@ -578,9 +668,18 @@ async function runGitSearch(
     gitCwd = targetPath;
   }
 
-  const res = await execArgs('git', validation.args, { cwd: gitCwd, timeoutMs: 10000 });
+  const timeoutMs = query.timeoutSec === undefined
+    ? DEFAULT_GIT_TIMEOUT_MS
+    : Math.min(Math.max(Math.round(query.timeoutSec * 1000), MIN_GIT_TIMEOUT_MS), MAX_GIT_TIMEOUT_MS);
+  const filterConfig = await disabledFilterDriverConfig(gitCwd);
+  if (!filterConfig.ok) return filterConfig;
+  const res = await execArgs('git', withRepoConfigProgramsDisabled(validation.args, filterConfig.overrides), {
+    cwd: gitCwd,
+    timeoutMs,
+    env: SAFE_GIT_ENV,
+  });
   if (res.timedOut) {
-    return { ok: false, error: `git ${validation.args[0]} timed out after 10000ms` };
+    return { ok: false, error: `git ${validation.args[0]} timed out after ${timeoutMs}ms; raise timeoutSec (max ${MAX_GIT_TIMEOUT_MS / 1000})` };
   }
 
   const subcommand = validation.args[0] ?? '';
@@ -593,7 +692,10 @@ async function runGitSearch(
     return { ok: false, error: errText };
   }
 
-  const out = res.stdout.trimEnd();
+  // Remote URLs may embed credentials (https://user:token@host); never echo them back to the agent.
+  const out = subcommand === 'remote'
+    ? res.stdout.trimEnd().replace(/(\w+:\/\/)[^@\s]+@/g, '$1***@')
+    : res.stdout.trimEnd();
   return { ok: true, text: out.length > 0 ? out : '(no output)' };
 }
 
@@ -624,6 +726,9 @@ function validateQueryShape(raw: unknown, idx: number): { ok: true; query: Searc
   if (obj.sortBy !== undefined && (typeof obj.sortBy !== 'string' || !VALID_SORT_BY.has(obj.sortBy as SortBy))) {
     return { ok: false, error: `Query #${idx + 1} has invalid sortBy "${String(obj.sortBy)}"` };
   }
+  if (obj.timeoutSec !== undefined && (typeof obj.timeoutSec !== 'number' || !Number.isFinite(obj.timeoutSec) || obj.timeoutSec <= 0)) {
+    return { ok: false, error: `Query #${idx + 1} timeoutSec must be a positive number` };
+  }
 
   return {
     ok: true,
@@ -638,6 +743,7 @@ function validateQueryShape(raw: unknown, idx: number): { ok: true; query: Searc
       contextLines: typeof obj.contextLines === 'number' ? obj.contextLines : undefined,
       maxResults: typeof obj.maxResults === 'number' ? obj.maxResults : undefined,
       sortBy: obj.sortBy as SortBy | undefined,
+      timeoutSec: obj.timeoutSec as number | undefined,
     },
   };
 }
@@ -669,20 +775,16 @@ export const batchSearchTool: McpToolDefinition = {
             contextLines: { type: 'number', minimum: 0, maximum: MAX_CONTEXT_LINES },
             maxResults: { type: 'number', minimum: 1, maximum: MAX_ALLOWED_RESULTS },
             sortBy: { type: 'string', enum: ['path', 'mtime'] },
+            timeoutSec: { type: 'number', description: 'git only, default 30' },
           },
           required: ['pattern'],
         },
       },
       type: { type: 'string', enum: ['text', 'regex', 'glob', 'fuzzy', 'git'], description: 'Single-query shorthand type (defaults to "text")' },
+      // The single-query shorthand also accepts every queries[] field at top level; only the common ones are
+      // listed so the always-loaded schema stays under Claude's 8000-byte tools/list budget.
       pattern: { type: 'string', description: 'Single-query shorthand pattern' },
       path: { type: 'string', description: 'Relative path' },
-      glob: { type: 'string' },
-      caseSensitive: { type: 'boolean' },
-      multiline: { type: 'boolean' },
-      outputMode: { type: 'string', enum: ['content', 'files_with_matches', 'count'] },
-      contextLines: { type: 'number', minimum: 0, maximum: MAX_CONTEXT_LINES },
-      maxResults: { type: 'number', minimum: 1, maximum: MAX_ALLOWED_RESULTS },
-      sortBy: { type: 'string', enum: ['path', 'mtime'] },
     },
   },
 

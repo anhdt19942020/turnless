@@ -6,9 +6,10 @@ const ROUTING_BODY = `# turnless MCP Tool Routing
 
 Use \`turnless\` MCP tools to cut tool turns and token overhead while keeping outputs bounded:
 
-- **\`batch_search\`**: Whenever you need >=2 text/regex searches, file globs, fuzzy path lookups (\`type: "fuzzy"\`), or read-only \`git\` queries (\`status\`, \`diff\`, \`log\`, \`show\`), combine them into a single \`batch_search\` call instead of serial searches. Start broad with \`outputMode: "files_with_matches"\` or \`"count"\`.
+- **\`batch_search\`**: Whenever you need >=2 text/regex searches, file globs, fuzzy path lookups (\`type: "fuzzy"\`), or read-only \`git\` queries (\`status\`, \`diff\`, \`log\`, \`show\`, \`rev-list\`, \`remote -v\`; a leading \`git\` is optional), combine them into a single \`batch_search\` call instead of serial searches. Start broad with \`outputMode: "files_with_matches"\` or \`"count"\`.
 - **\`batch_outline\`**: Inspect symbols, headings, and 1-based \`[start-end]\` line ranges on unfamiliar or large files (>200 lines) across 1..40 files before reading code.
-- **\`batch_read\`**: Fetch targeted line ranges (\`files\` / \`specs\`) or named symbols (\`symbols: ["foo", "Class.method"]\`) across multiple files in one call instead of reading entire files sequentially.
+- **\`batch_read\`**: Fetch targeted line ranges (\`files\` / \`specs\`) or named symbols (\`symbols: ["foo", "Class.method"]\`) across multiple files in one call instead of reading entire files sequentially. \`{ path }\` alone reads a whole file (head + next range when over budget).
+- **Several sections of the same file**: one \`batch_read\` call with every range in one spec, e.g. \`specs: ["src/a.ts:1-40,120-160,300-320"]\`, instead of repeated reads with offsets.
 - **\`batch_edit\`**: Apply multi-hunk or multi-file edits atomically in one call; pass \`verify\` to run a fast check right after writing.
 - **\`batch_check\`**: Run >=2 independent verification commands (typecheck, lint, tests) concurrently with compact output instead of serial shell calls.
 - **Size caps**: Respect \`maxChars\` / \`maxResults\` defaults. When output is truncated, narrow the query, path, or line range rather than dumping whole files.

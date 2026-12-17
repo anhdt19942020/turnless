@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileAtomic } from '../core/fs-utils.js';
 
-export const VERSION = '0.2.3';
+export const VERSION = '0.2.4';
 
 export type CanonicalHost =
   | 'claude'
@@ -402,7 +402,13 @@ export async function probeMcpStdio(
           return t._meta === undefined;
         });
         if (!metaValid) {
-          finish(false, 'MCP tools/list _meta anthropic/alwaysLoad mismatch');
+          const actual = rawTools
+            .filter((t) => isPlainObject(t._meta) && t._meta['anthropic/alwaysLoad'] === true)
+            .map((t) => String(t.name));
+          finish(
+            false,
+            `MCP tools/list _meta anthropic/alwaysLoad mismatch: expected (${opts.expectAlwaysLoadTools.join(', ')}), got (${actual.join(', ') || 'none'}); reinstall to refresh the server bundle`,
+          );
           return;
         }
       }

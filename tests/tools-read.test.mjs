@@ -600,7 +600,9 @@ describe('batch_read tool', () => {
       workspaceDir,
     );
     assert.equal(capped.isError, undefined);
-    assert.match(textOf(capped), /\[truncated:/);
+    assert.ok(textOf(capped).length <= 200, `got ${textOf(capped).length}`);
+    // A cut range ends at a line boundary and names exactly where to resume.
+    assert.match(textOf(capped), /read next with specs: \["src\/sample\.ts:\d+-34"\]/);
 
     const traversal = await readRangesTool.handler(
       { specs: ['../outside/secret.txt:1-5'] },
