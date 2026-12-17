@@ -5,7 +5,7 @@ All notable changes to `turnless` will be documented in this file.
 ## [0.2.4] - 2026-12-17
 
 ### Security
-- **`batch_search` git:** Blocked `git grep -O` / `--open-files-in-pager`, which ran an arbitrary program from a "read-only" query, and any abbreviation of a dangerous long flag (git accepts unique prefixes such as `--open-files-in-p` or `--outp`). `remote -v` output now masks credentials embedded in URLs.
+- **`batch_search` git:** Blocked `git grep -O` / `--open-files-in-pager`, which ran an arbitrary program from a "read-only" query, and any abbreviation of a dangerous long flag (git accepts unique prefixes such as `--open-files-in-p` or `--outp`). `remote -v` output now masks credentials embedded in URLs. Bundled short flags with attached values (`-nO<cmd>`, `-O1`) are checked letter by letter. Git queries pin `core.fsmonitor`, `log.showSignature` and the `gpg.*` programs, and pass `--no-ext-diff`/`--no-textconv`, so a repository's own `.git/config` cannot make a read-only query run a program.
 
 ### Fixed
 - **`batch_search` (rg):** Backslashes in matched code are kept; only file paths are normalized to `/` (via `rg --path-separator /`).
