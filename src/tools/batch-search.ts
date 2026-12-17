@@ -575,6 +575,7 @@ function runFuzzyPathSearch(
 const SAFE_GIT_CONFIG = [
   '--no-optional-locks',
   '-c', 'core.fsmonitor=false',
+  '-c', 'core.hooksPath=/dev/null',
   '-c', 'log.showSignature=false',
   '-c', 'gpg.program=gpg',
   '-c', 'gpg.ssh.program=ssh-keygen',
@@ -586,12 +587,16 @@ const NO_DIFF_DRIVER_FLAGS: Record<string, readonly string[]> = {
   show: ['--no-ext-diff', '--no-textconv'],
   blame: ['--no-textconv'],
 };
+// `stash list|show` accept diff options after their own subcommand word.
+const STASH_DIFF_DRIVER_FLAGS = ['--no-ext-diff', '--no-textconv'];
+// Partial clones would otherwise fetch missing objects, running transport programs from config.
+const SAFE_GIT_ENV = { GIT_NO_LAZY_FETCH: '1' };
 
 const FILTER_DRIVER_KEYS = ['clean', 'smudge', 'process'];
 
 /** `-c` overrides that blank every filter driver configured in any scope (driver names are config-defined). */
 async function disabledFilterDriverConfig(gitCwd: string): Promise<string[]> {
-  const res = await execArgs('git', ['config', '--get-regexp', '^filter\\.'], { cwd: gitCwd, timeoutMs: 5000 });
+  const res = await execArgs('git', ['config', '--get-regexp', '^filter\\.'], { cwd: gitCwd, timeoutMs: 5000, env: SAFE_GIT_ENV });
   const names = new Set(
     res.stdout
       .split(/\r?\n/)
@@ -609,6 +614,10 @@ function withRepoConfigProgramsDisabled(args: readonly string[], filterOverrides
   const [subcommand, ...rest] = args;
   const pinned = [...SAFE_GIT_CONFIG, ...filterOverrides];
   if (subcommand === undefined) return pinned;
+  if (subcommand === 'stash') {
+    const [stashSub, ...stashRest] = rest;
+    return [...pinned, subcommand, ...(stashSub === undefined ? [] : [stashSub, ...STASH_DIFF_DRIVER_FLAGS]), ...stashRest];
+  }
   return [...pinned, subcommand, ...(NO_DIFF_DRIVER_FLAGS[subcommand] ?? []), ...rest];
 }
 
@@ -631,7 +640,11 @@ async function runGitSearch(
     ? DEFAULT_GIT_TIMEOUT_MS
     : Math.min(Math.max(Math.round(query.timeoutSec * 1000), MIN_GIT_TIMEOUT_MS), MAX_GIT_TIMEOUT_MS);
   const filterOverrides = await disabledFilterDriverConfig(gitCwd);
-  const res = await execArgs('git', withRepoConfigProgramsDisabled(validation.args, filterOverrides), { cwd: gitCwd, timeoutMs });
+  const res = await execArgs('git', withRepoConfigProgramsDisabled(validation.args, filterOverrides), {
+    cwd: gitCwd,
+    timeoutMs,
+    env: SAFE_GIT_ENV,
+  });
   if (res.timedOut) {
     return { ok: false, error: `git ${validation.args[0]} timed out after ${timeoutMs}ms; raise timeoutSec (max ${MAX_GIT_TIMEOUT_MS / 1000})` };
   }

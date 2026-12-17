@@ -453,6 +453,15 @@ export function validateReadOnlyGitArgs(rawArgs: string): GitArgsValidation {
     }
   }
 
+  // `status -v` prints a diff (running repo textconv drivers); `describe --dirty/--broken` refreshes and
+  // rewrites .git/index. Neither is needed for read-only inspection.
+  if (subcommand === 'status' && args.slice(1).some((a) => expandFlagTokens(a).includes('-v') || a.startsWith('--verbose'))) {
+    return { ok: false, error: 'Disallowed git flag: status -v/--verbose (use diff instead)' };
+  }
+  if (subcommand === 'describe' && args.slice(1).some((a) => a.startsWith('--dirty') || a.startsWith('--broken'))) {
+    return { ok: false, error: 'Disallowed git flag: describe --dirty/--broken writes the index' };
+  }
+
   // `remote` subcommands (add, remove, set-url, prune, update) change config or hit the network; only listing is allowed.
   if (subcommand === 'remote') {
     const rest = args.slice(1);

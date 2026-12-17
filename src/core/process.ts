@@ -208,10 +208,11 @@ export function execCommand(command: string, opts: ExecOptions): Promise<ExecRes
 export function execArgs(
   cmd: string,
   args: string[],
-  opts: { cwd: string; timeoutMs?: number; maxOutputBytes?: number },
+  opts: { cwd: string; timeoutMs?: number; maxOutputBytes?: number; env?: Readonly<Record<string, string>> },
 ): Promise<ExecResult> {
   const child = spawn(cmd, args, {
     cwd: opts.cwd,
+    env: opts.env ? { ...process.env, ...opts.env } : process.env,
     shell: false,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],

@@ -198,6 +198,9 @@ describe('batch_search git queries', () => {
       'grep -O1 x',
       'grep -1Oturnless-no-such-pager x',
       'grep -n1Oturnless-no-such-pager x',
+      'status -v',
+      'status --verbose',
+      'describe --dirty',
       'diff --outp=out.txt',
       'remote show origin',
       'remote update',
@@ -252,6 +255,27 @@ describe('batch_search git queries', () => {
     } finally {
       git(['config', '--unset', 'filter.evil.clean']);
       git(['checkout', '--', 'src/small.ts']);
+      for (const f of [marker, script, path.join(workspaceDir, '.gitattributes')]) fs.rmSync(f, { force: true });
+    }
+  });
+
+  it('does not run textconv drivers on stash diffs', async () => {
+    const marker = path.join(workspaceDir, 'textconv-ran');
+    const script = path.join(workspaceDir, 'tconv.js');
+    fs.writeFileSync(script, `require('fs').writeFileSync(${JSON.stringify(marker)}, ''); process.stdout.write(require('fs').readFileSync(process.argv[2]));\n`);
+    fs.writeFileSync(path.join(workspaceDir, '.gitattributes'), 'src/small.ts diff=evil\n');
+    git(['config', 'diff.evil.textconv', 'node tconv.js']);
+    fs.appendFileSync(path.join(workspaceDir, 'src/small.ts'), '// stashed\n');
+    git(['stash', 'push', '-q', '--', 'src/small.ts']);
+    try {
+      await mods.search.batchSearchTool.handler(
+        { queries: [{ type: 'git', pattern: 'stash list -p' }, { type: 'git', pattern: 'stash show -p' }] },
+        workspaceDir,
+      );
+      assert.equal(fs.existsSync(marker), false, 'repo-configured textconv ran on a stash diff');
+    } finally {
+      git(['stash', 'drop', '-q']);
+      git(['config', '--unset', 'diff.evil.textconv']);
       for (const f of [marker, script, path.join(workspaceDir, '.gitattributes')]) fs.rmSync(f, { force: true });
     }
   });
