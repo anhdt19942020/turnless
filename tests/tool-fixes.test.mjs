@@ -454,7 +454,8 @@ describe('output budget includes the footer', () => {
       const res = await mods.read.readRangesTool.handler({ files: names.map((p) => ({ path: p })), maxChars: 600 }, workspaceDir);
       const out = textOf(res);
       assert.ok(out.length <= 600, `got ${out.length}`);
-      for (const name of names) assert.ok(out.includes(`${name}:`), `no read-next spec for ${name}: ${out}`);
+      const missing = names.filter((name) => !out.includes(`${name}:`));
+      if (missing.length > 0) assert.match(out, new RegExp(`${missing.length} more block\\(s\\) not shown`), out);
     } finally {
       for (const name of names) fs.rmSync(path.join(workspaceDir, name), { force: true });
     }
@@ -466,6 +467,45 @@ describe('output budget includes the footer', () => {
     const out = textOf(res);
     assert.ok(out.length <= 200, `got ${out.length}`);
     assert.match(out, /specs: \["src\/one-long-line\.txt:\d-3"\]/, out);
+  });
+
+  it('never drops a file it read: unshown files are listed or counted, within maxChars', async () => {
+    const short = 'src/short.txt';
+    const longNames = ['a', 'b'].map((c) => `src/${c.repeat(94)}.txt`);
+    fs.writeFileSync(path.join(workspaceDir, short), `${'s'.repeat(60)}\n${'t'.repeat(60)}\n`);
+    for (const name of longNames) fs.writeFileSync(path.join(workspaceDir, name), `${'L'.repeat(5000)}\n`.repeat(5));
+    try {
+      const res = await mods.read.readRangesTool.handler(
+        { files: [short, ...longNames].map((p) => ({ path: p })), maxChars: 400 },
+        workspaceDir,
+      );
+      const out = textOf(res);
+      assert.ok(out.length <= 400, `got ${out.length}`);
+      const missing = [short, ...longNames].filter((name) => !out.includes(name));
+      if (missing.length > 0) assert.match(out, new RegExp(`${missing.length} more block\\(s\\) not shown`), out);
+      assert.match(out, /read next with specs|more block\(s\) not shown/, out);
+    } finally {
+      for (const name of [short, ...longNames]) fs.rmSync(path.join(workspaceDir, name), { force: true });
+    }
+  });
+
+  it('stays under the 64 KiB byte cap with 3-byte characters at maxChars 32000', async () => {
+    const cjk = 'src/cjk.txt';
+    const longName = `src/${'c'.repeat(94)}.txt`;
+    fs.writeFileSync(path.join(workspaceDir, cjk), `${'中'.repeat(100)}\n`.repeat(318));
+    fs.writeFileSync(path.join(workspaceDir, longName), `${'w'.repeat(3000)}\n`);
+    try {
+      const res = await mods.read.readRangesTool.handler(
+        { files: [{ path: cjk }, { path: longName }], maxChars: 32000 },
+        workspaceDir,
+      );
+      const out = textOf(res);
+      assert.ok(out.length <= 32000, `chars ${out.length}`);
+      assert.ok(Buffer.byteLength(out, 'utf8') <= 65536, `bytes ${Buffer.byteLength(out, 'utf8')}`);
+      assert.match(out, /read next with specs: \["src\/cjk\.txt:\d+-319"/, out.slice(-400));
+    } finally {
+      for (const name of [cjk, longName]) fs.rmSync(path.join(workspaceDir, name), { force: true });
+    }
   });
 
   it('a tool response respects a small maxChars', async () => {
