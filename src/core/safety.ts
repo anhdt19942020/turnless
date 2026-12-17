@@ -360,6 +360,27 @@ function isAbbreviatedDangerousLongFlag(token: string): boolean {
   return DANGEROUS_LONG_GIT_FLAGS.some((flag) => flag.startsWith(token));
 }
 
+interface RefusedFlags {
+  short: readonly string[];
+  long: readonly string[];
+  reason: string;
+}
+
+// Per-subcommand flags that read outside the workspace, write .git/index, or print diffs through repo drivers.
+const SUBCOMMAND_REFUSED_FLAGS: Readonly<Record<string, RefusedFlags>> = {
+  status: { short: ['-v'], long: ['--verbose'], reason: 'prints a diff; use diff instead' },
+  describe: { short: [], long: ['--dirty', '--broken'], reason: 'rewrites the index' },
+  blame: { short: ['-S'], long: ['--contents', '--ignore-revs-file'], reason: 'reads a file outside the repository' },
+};
+
+/** Match a refused flag in any form git accepts: bundled short letters or an unambiguous long prefix. */
+function matchesRefusedFlag(arg: string, refused: RefusedFlags): boolean {
+  if (expandFlagTokens(arg).some((token) => refused.short.includes(token))) return true;
+  const longName = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
+  if (!longName.startsWith('--') || longName.length < 4) return false;
+  return refused.long.some((flag) => flag.startsWith(longName));
+}
+
 function expandFlagTokens(arg: string): string[] {
   const flagName = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
   if (!flagName.startsWith('-') || flagName.startsWith('--')) return [flagName];
@@ -453,13 +474,10 @@ export function validateReadOnlyGitArgs(rawArgs: string): GitArgsValidation {
     }
   }
 
-  // `status -v` prints a diff (running repo textconv drivers); `describe --dirty/--broken` refreshes and
-  // rewrites .git/index. Neither is needed for read-only inspection.
-  if (subcommand === 'status' && args.slice(1).some((a) => expandFlagTokens(a).includes('-v') || a.startsWith('--verbose'))) {
-    return { ok: false, error: 'Disallowed git flag: status -v/--verbose (use diff instead)' };
-  }
-  if (subcommand === 'describe' && args.slice(1).some((a) => a.startsWith('--dirty') || a.startsWith('--broken'))) {
-    return { ok: false, error: 'Disallowed git flag: describe --dirty/--broken writes the index' };
+  const refused = SUBCOMMAND_REFUSED_FLAGS[subcommand];
+  const refusedArg = refused && args.slice(1).find((a) => matchesRefusedFlag(a, refused));
+  if (refused && refusedArg) {
+    return { ok: false, error: `Disallowed git ${subcommand} flag: ${refusedArg} (${refused.reason})` };
   }
 
   // `remote` subcommands (add, remove, set-url, prune, update) change config or hit the network; only listing is allowed.
