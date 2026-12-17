@@ -433,7 +433,8 @@ async function tryRgSearch(
   } else if (outputMode === 'count') {
     rgArgs.push('-c');
   } else {
-    rgArgs.push('-n', '-H');
+    // --null ends each path with NUL, so a ':' or '-' in a file name is never read as the line separator.
+    rgArgs.push('-n', '-H', '--null');
     if (contextLines > 0) {
       rgArgs.push('-C', String(contextLines));
     }
@@ -458,14 +459,31 @@ async function tryRgSearch(
   const capped: string[] = [];
   let matchCount = 0;
   for (const line of rawLines) {
-    const isMatchLine = /^[^:]+:\d+:/.test(line);
-    if (isMatchLine) {
+    const formatted = formatRgContentLine(line);
+    if (formatted.isMatch) {
       if (matchCount >= maxResults) break;
       matchCount++;
     }
-    capped.push(truncateLine(line));
+    capped.push(formatted.text);
   }
   return { usedRg: true, lines: capped };
+}
+
+const RG_LINE_AFTER_PATH_RE = /^(\d+)([:-])(.*)$/;
+
+/**
+ * Render one `rg -n --null` line exactly like the built-in search (`path:12: text`, context `path-11- text`), so
+ * results read the same whether or not rg is installed. Group separators (`--`) pass through unchanged.
+ */
+function formatRgContentLine(line: string): { text: string; isMatch: boolean } {
+  const nul = line.indexOf('\0');
+  const parsed = nul === -1 ? null : RG_LINE_AFTER_PATH_RE.exec(line.slice(nul + 1));
+  if (!parsed) return { text: truncateLine(line.replace(/\0/g, ':')), isMatch: false };
+  const [, lineNumber, separator, content] = parsed;
+  return {
+    text: `${line.slice(0, nul)}${separator}${lineNumber}${separator} ${truncateLine(content ?? '')}`,
+    isMatch: separator === ':',
+  };
 }
 
 function runGlobSearch(
