@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { capOutput } from '../core/budget.js';
+import { capOutput, clampMaxChars, clipLongLine } from '../core/budget.js';
 import { detectLineEnding, isBinaryBuffer, normalizeLineEndings, writeFileAtomic } from '../core/fs-utils.js';
-import { execCommand } from '../core/process.js';
+import { describeTruncation, execCommand, type ExecResult } from '../core/process.js';
 import { checkCommandSafety, resolveRootCwd, resolveSafePath } from '../core/safety.js';
 import type { McpToolDefinition, ToolCallResult, ToolHandlerContext } from '../mcp/server.js';
 
@@ -40,13 +40,18 @@ interface PlannedWrite {
 }
 
 const MAX_EDITS = 30;
+const MIN_DIFF_BUDGET_CHARS = 200;
+const MAX_VERIFY_LINE_CHARS = 300;
 const MIN_VERIFY_TIMEOUT_MS = 1000;
 const MAX_VERIFY_TIMEOUT_MS = 300_000;
 const DEFAULT_VERIFY_TIMEOUT_SEC = 60;
 
-function errorResult(message: string): ToolCallResult {
+// Every early return happens before any disk write, so this is the status unless a caller passes another.
+const NOTHING_WRITTEN_STATUS = 'Status: write=none (rejected before writing); verify=not run; rollback=none';
+
+function errorResult(message: string, statusLine = NOTHING_WRITTEN_STATUS): ToolCallResult {
   return {
-    content: [{ type: 'text', text: message }],
+    content: [{ type: 'text', text: `${statusLine}\n${message}` }],
     isError: true,
   };
 }
@@ -412,13 +417,40 @@ function rollbackWrites(written: PlannedWrite[]): string[] {
   return rollbackErrors;
 }
 
-function formatVerifyOutput(command: string, exitCode: number | null, timedOut: boolean, durationMs: number, stdout: string, stderr: string): string {
-  const status = timedOut ? 'TIMED OUT' : exitCode === 0 ? 'PASS' : `FAIL (exit=${exitCode})`;
-  const lines = [`Verify [${status}] ${command} (${durationMs}ms)`];
-  const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join('\n');
+/**
+ * The status line and the verify result are what the caller acts on, so they stay whole; the diff preview
+ * absorbs any cut needed to fit `maxChars`.
+ */
+function composeEditReport(statusLine: string, diffs: string, verifySection: string, maxChars: number | undefined): string {
+  const budget = clampMaxChars(maxChars);
+  const verifyText = clipVerifyToBudget(verifySection, Math.floor(budget / 2));
+  const fixed = statusLine.length + (verifyText ? verifyText.length + 2 : 0) + 1;
+  const diffBudget = budget - fixed;
+  if (diffBudget < MIN_DIFF_BUDGET_CHARS) {
+    return capOutput([statusLine, verifyText].filter(Boolean).join('\n\n'), budget).text;
+  }
+  const diffText = capOutput(diffs, diffBudget).text;
+  return [`${statusLine}\n${diffText}`, verifyText].filter(Boolean).join('\n\n');
+}
+
+function clipVerifyToBudget(verifySection: string, maxVerifyChars: number): string {
+  if (verifySection.length <= maxVerifyChars) return verifySection;
+  const [title, ...rest] = verifySection.split('\n');
+  return `${title}\n${rest.join('\n').slice(-(maxVerifyChars - title!.length - 1))}`;
+}
+
+function formatStatusLine(write: string, verify: string, rollback: string): string {
+  return `Status: write=${write}; verify=${verify}; rollback=${rollback}`;
+}
+
+function formatVerifyOutput(command: string, res: ExecResult): string {
+  const status = res.timedOut ? 'TIMED OUT' : res.exitCode === 0 ? 'PASS' : `FAIL (exit=${res.exitCode})`;
+  const truncation = describeTruncation(res);
+  const lines = [`Verify [${status}] ${command} (${res.durationMs}ms)${truncation ? ` ${truncation}` : ''}`];
+  const combined = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join('\n');
   if (combined.length > 0) {
-    const tail = combined.split(/\r?\n/).slice(-25).join('\n');
-    lines.push(tail);
+    const tail = combined.split(/\r?\n/).slice(-25).map((line) => clipLongLine(line, MAX_VERIFY_LINE_CHARS));
+    lines.push(tail.join('\n'));
   }
   return lines.join('\n');
 }
@@ -439,7 +471,7 @@ const HUNK_ITEM_SCHEMA = {
 export const applyEditsTool: McpToolDefinition = {
   name: 'batch_edit',
   description:
-    'Atomically validate and apply multi-file edits (create or hunks) in memory before touching disk, with rollback on failure and optional safe inline verify.',
+    'Validate multi-file edits (create or hunks) in memory, then write. A failed disk write rolls back earlier writes; a failed `verify` keeps the edits. First output line: write/verify/rollback status.',
   annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   inputSchema: {
     type: 'object',
@@ -620,10 +652,14 @@ export const applyEditsTool: McpToolDefinition = {
           written.push(plan);
         } catch (err) {
           const rollbackErrors = rollbackWrites(written);
+          const rollbackState = rollbackErrors.length === 0 ? `done (${written.length} file(s) restored)` : 'failed';
           const rollbackNote = rollbackErrors.length === 0
             ? `Rolled back ${written.length} prior write(s).`
             : `Rollback errors: ${rollbackErrors.join('; ')}`;
-          return errorResult(`Write failed on ${plan.relPath}: ${(err as Error).message}. ${rollbackNote}`);
+          return errorResult(
+            `Write failed on ${plan.relPath}: ${(err as Error).message}. ${rollbackNote}`,
+            formatStatusLine('failed', 'not run', rollbackState),
+          );
         }
       }
     }
@@ -641,24 +677,20 @@ export const applyEditsTool: McpToolDefinition = {
 
     // Phase 3: Inline verify
     let verifyFailed = false;
+    let verifyState = dryRun ? 'not run (dry run)' : 'not requested';
+    let verifySection = '';
     if (verifyCmd !== undefined && !dryRun) {
       const verifyResult = await execCommand(verifyCmd, { cwd: safeCwd, timeoutMs: verifyTimeoutMs });
       verifyFailed = verifyResult.timedOut || verifyResult.exitCode !== 0;
-      sections.push(
-        `\n${formatVerifyOutput(
-          verifyCmd,
-          verifyResult.exitCode,
-          verifyResult.timedOut,
-          verifyResult.durationMs,
-          verifyResult.stdout,
-          verifyResult.stderr,
-        )}`,
-      );
+      verifyState = verifyResult.timedOut ? 'timed out' : verifyFailed ? 'fail' : 'pass';
+      verifySection = formatVerifyOutput(verifyCmd, verifyResult);
     }
 
-    const capped = capOutput(sections.join('\n'), maxChars);
+    const writeState = dryRun ? 'dry run (nothing written)' : 'applied';
+    const rollbackState = verifyFailed ? 'none (edits kept on disk)' : 'none';
+    const statusLine = formatStatusLine(writeState, verifyState, rollbackState);
     return {
-      content: [{ type: 'text', text: capped.text }],
+      content: [{ type: 'text', text: composeEditReport(statusLine, sections.join('\n'), verifySection, maxChars) }],
       isError: verifyFailed,
     };
   },

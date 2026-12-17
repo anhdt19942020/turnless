@@ -21,6 +21,7 @@ interface SearchQueryInput {
   contextLines?: number;
   maxResults?: number;
   sortBy?: SortBy;
+  timeoutSec?: number;
 }
 
 interface SearchFileItem extends WalkFileEntry {
@@ -34,6 +35,9 @@ const MAX_QUERIES = 20;
 const DEFAULT_MAX_RESULTS = 40;
 const MAX_ALLOWED_RESULTS = 200;
 const MAX_CONTEXT_LINES = 10;
+export const DEFAULT_GIT_TIMEOUT_MS = 30_000;
+const MIN_GIT_TIMEOUT_MS = 1_000;
+const MAX_GIT_TIMEOUT_MS = 120_000;
 const MAX_SEARCH_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_DISPLAY_LINE_CHARS = 500;
 
@@ -418,7 +422,8 @@ async function tryRgSearch(
     return { usedRg: false, lines: [] };
   }
 
-  const rgArgs = ['--no-heading', '--color', 'never'];
+  // rg prints Windows paths with `\`; --path-separator fixes only the path so code content keeps its backslashes.
+  const rgArgs = ['--no-heading', '--color', 'never', '--path-separator', '/'];
   if (query.type === 'text') rgArgs.push('-F');
   if (!caseSensitive) rgArgs.push('-i');
   if (query.glob) rgArgs.push('-g', query.glob);
@@ -443,7 +448,7 @@ async function tryRgSearch(
 
   const rawLines = res.stdout
     .split(/\r?\n/)
-    .map((l) => l.replace(/\\/g, '/').replace(/^\.\//, ''))
+    .map((l) => l.replace(/^\.\//, ''))
     .filter((l) => l.length > 0);
 
   if (outputMode === 'files_with_matches' || outputMode === 'count') {
@@ -578,9 +583,12 @@ async function runGitSearch(
     gitCwd = targetPath;
   }
 
-  const res = await execArgs('git', validation.args, { cwd: gitCwd, timeoutMs: 10000 });
+  const timeoutMs = query.timeoutSec === undefined
+    ? DEFAULT_GIT_TIMEOUT_MS
+    : Math.min(Math.max(Math.round(query.timeoutSec * 1000), MIN_GIT_TIMEOUT_MS), MAX_GIT_TIMEOUT_MS);
+  const res = await execArgs('git', validation.args, { cwd: gitCwd, timeoutMs });
   if (res.timedOut) {
-    return { ok: false, error: `git ${validation.args[0]} timed out after 10000ms` };
+    return { ok: false, error: `git ${validation.args[0]} timed out after ${timeoutMs}ms; raise timeoutSec (max ${MAX_GIT_TIMEOUT_MS / 1000})` };
   }
 
   const subcommand = validation.args[0] ?? '';
@@ -593,7 +601,10 @@ async function runGitSearch(
     return { ok: false, error: errText };
   }
 
-  const out = res.stdout.trimEnd();
+  // Remote URLs may embed credentials (https://user:token@host); never echo them back to the agent.
+  const out = subcommand === 'remote'
+    ? res.stdout.trimEnd().replace(/(\w+:\/\/)[^/@\s]+@/g, '$1***@')
+    : res.stdout.trimEnd();
   return { ok: true, text: out.length > 0 ? out : '(no output)' };
 }
 
@@ -624,6 +635,9 @@ function validateQueryShape(raw: unknown, idx: number): { ok: true; query: Searc
   if (obj.sortBy !== undefined && (typeof obj.sortBy !== 'string' || !VALID_SORT_BY.has(obj.sortBy as SortBy))) {
     return { ok: false, error: `Query #${idx + 1} has invalid sortBy "${String(obj.sortBy)}"` };
   }
+  if (obj.timeoutSec !== undefined && (typeof obj.timeoutSec !== 'number' || !Number.isFinite(obj.timeoutSec) || obj.timeoutSec <= 0)) {
+    return { ok: false, error: `Query #${idx + 1} timeoutSec must be a positive number` };
+  }
 
   return {
     ok: true,
@@ -638,6 +652,7 @@ function validateQueryShape(raw: unknown, idx: number): { ok: true; query: Searc
       contextLines: typeof obj.contextLines === 'number' ? obj.contextLines : undefined,
       maxResults: typeof obj.maxResults === 'number' ? obj.maxResults : undefined,
       sortBy: obj.sortBy as SortBy | undefined,
+      timeoutSec: obj.timeoutSec as number | undefined,
     },
   };
 }
@@ -669,20 +684,16 @@ export const batchSearchTool: McpToolDefinition = {
             contextLines: { type: 'number', minimum: 0, maximum: MAX_CONTEXT_LINES },
             maxResults: { type: 'number', minimum: 1, maximum: MAX_ALLOWED_RESULTS },
             sortBy: { type: 'string', enum: ['path', 'mtime'] },
+            timeoutSec: { type: 'number', description: 'git only, default 30' },
           },
           required: ['pattern'],
         },
       },
       type: { type: 'string', enum: ['text', 'regex', 'glob', 'fuzzy', 'git'], description: 'Single-query shorthand type (defaults to "text")' },
+      // The single-query shorthand also accepts every queries[] field at top level; only the common ones are
+      // listed so the always-loaded schema stays under Claude's 8000-byte tools/list budget.
       pattern: { type: 'string', description: 'Single-query shorthand pattern' },
       path: { type: 'string', description: 'Relative path' },
-      glob: { type: 'string' },
-      caseSensitive: { type: 'boolean' },
-      multiline: { type: 'boolean' },
-      outputMode: { type: 'string', enum: ['content', 'files_with_matches', 'count'] },
-      contextLines: { type: 'number', minimum: 0, maximum: MAX_CONTEXT_LINES },
-      maxResults: { type: 'number', minimum: 1, maximum: MAX_ALLOWED_RESULTS },
-      sortBy: { type: 'string', enum: ['path', 'mtime'] },
     },
   },
 

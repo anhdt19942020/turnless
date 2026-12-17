@@ -10,6 +10,15 @@ export function clampMaxChars(requested?: number, fallback = DEFAULT_MAX_CHARS):
 }
 
 /**
+ * Shorten one log line by dropping its middle, so a single huge line cannot crowd later lines out of a budget.
+ */
+export function clipLongLine(line: string, maxLineChars: number): string {
+  if (line.length <= maxLineChars) return line;
+  const keep = Math.floor((maxLineChars - 40) / 2);
+  return `${line.slice(0, keep)} [... ${line.length - 2 * keep} chars ...] ${line.slice(-keep)}`;
+}
+
+/**
  * Enforce both character and UTF-8 byte output budgets with a deterministic footer.
  */
 export function capOutput(
@@ -25,8 +34,12 @@ export function capOutput(
     return { text, truncated: false };
   }
 
-  let cut = text.slice(0, effectiveChars);
-  while (Buffer.byteLength(cut, 'utf8') > hardMaxBytes - 160 && cut.length > 0) {
+  // The footer counts against the budget, so reserve its worst-case length before cutting.
+  const footerFor = (shown: number): string =>
+    `\n\n[truncated: showed ${shown} of ${totalChars} chars (${totalBytes} bytes); narrow query/ranges or raise maxChars]`;
+  const footerReserve = footerFor(totalChars).length;
+  let cut = text.slice(0, Math.max(0, effectiveChars - footerReserve));
+  while (Buffer.byteLength(cut, 'utf8') > hardMaxBytes - footerReserve && cut.length > 0) {
     cut = cut.slice(0, Math.floor(cut.length * 0.85));
   }
 
@@ -36,6 +49,5 @@ export function capOutput(
     cut = cut.slice(0, lastNewline);
   }
 
-  const footer = `\n\n[truncated: showed ${cut.length} of ${totalChars} chars (${totalBytes} bytes); narrow query/ranges or raise maxChars]`;
-  return { text: cut + footer, truncated: true };
+  return { text: cut + footerFor(cut.length), truncated: true };
 }

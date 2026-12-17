@@ -4,6 +4,11 @@ export interface ExecResult {
   exitCode: number | null;
   stdout: string;
   stderr: string;
+  /** Bytes the process wrote, including any middle part dropped from `stdout`. */
+  stdoutTotalBytes: number;
+  stderrTotalBytes: number;
+  /** True when stdout or stderr exceeded the byte cap and its middle was replaced by a marker. */
+  truncated: boolean;
   durationMs: number;
   timedOut: boolean;
 }
@@ -13,6 +18,76 @@ export interface ExecOptions {
   timeoutMs?: number;
   maxOutputBytes?: number;
   shell?: boolean;
+}
+
+const DEFAULT_MAX_OUTPUT_BYTES = 128 * 1024;
+
+/**
+ * Collects one output stream under a byte cap. Failures are usually printed last, so when the cap is hit
+ * the first half and the most recent half are kept and the middle is dropped.
+ */
+class BoundedOutput {
+  private readonly headLimit: number;
+  private readonly tailLimit: number;
+  private readonly keepsTail: boolean;
+  private readonly head: Buffer[] = [];
+  private headBytes = 0;
+  private tail: Buffer[] = [];
+  private tailBytes = 0;
+  totalBytes = 0;
+
+  /** `keepsTail: false` keeps only the first `maxBytes`, for parsers that must never see a cut seam. */
+  constructor(maxBytes: number, keepsTail: boolean) {
+    this.keepsTail = keepsTail;
+    this.headLimit = keepsTail ? Math.floor(maxBytes / 2) : maxBytes;
+    this.tailLimit = maxBytes - this.headLimit;
+  }
+
+  get isTruncated(): boolean {
+    return this.totalBytes > this.headLimit + this.tailLimit;
+  }
+
+  append(chunk: Buffer): void {
+    this.totalBytes += chunk.length;
+    const headRoom = this.headLimit - this.headBytes;
+    if (headRoom > 0) {
+      const headPart = chunk.subarray(0, headRoom);
+      this.head.push(headPart);
+      this.headBytes += headPart.length;
+      chunk = chunk.subarray(headPart.length);
+    }
+    if (chunk.length === 0 || !this.keepsTail) return;
+
+    this.tail.push(chunk);
+    this.tailBytes += chunk.length;
+    while (this.tailBytes > this.tailLimit) {
+      const first = this.tail[0]!;
+      const excess = this.tailBytes - this.tailLimit;
+      if (first.length <= excess) {
+        this.tail.shift();
+        this.tailBytes -= first.length;
+        continue;
+      }
+      this.tail[0] = first.subarray(excess);
+      this.tailBytes -= excess;
+    }
+  }
+
+  text(): string {
+    const headText = Buffer.concat(this.head).toString('utf8');
+    const tailText = Buffer.concat(this.tail).toString('utf8');
+    if (!this.isTruncated || !this.keepsTail) return headText + tailText;
+    const omitted = this.totalBytes - this.headBytes - this.tailBytes;
+    return `${headText}\n[... ${omitted} bytes omitted ...]\n${tailText}`;
+  }
+}
+
+/**
+ * One-line notice for output whose middle was dropped, or an empty string when nothing was cut.
+ */
+export function describeTruncation(res: ExecResult): string {
+  if (!res.truncated) return '';
+  return `[output truncated: stdout ${res.stdoutTotalBytes} bytes, stderr ${res.stderrTotalBytes} bytes total; middle omitted, head and tail kept]`;
 }
 
 function killProcessTree(child: ChildProcess, onDone: () => void): void {
@@ -62,28 +137,16 @@ function killProcessTree(child: ChildProcess, onDone: () => void): void {
   setTimeout(onDone, 150);
 }
 
-/**
- * Execute a shell command with strict timeout, process-tree cleanup, and bounded output.
- */
-export function execCommand(command: string, opts: ExecOptions): Promise<ExecResult> {
-  const timeoutMs = opts.timeoutMs ?? 60000;
-  const maxBytes = opts.maxOutputBytes ?? 128 * 1024;
+function collectChildResult(
+  child: ChildProcess,
+  timeoutMs: number,
+  maxBytes: number,
+  keepsTail: boolean,
+): Promise<ExecResult> {
   const startedAt = Date.now();
-
   return new Promise((resolve) => {
-    const isWin = process.platform === 'win32';
-    const child = spawn(command, {
-      cwd: opts.cwd,
-      shell: opts.shell ?? true,
-      detached: !isWin,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
+    const stdout = new BoundedOutput(maxBytes, keepsTail);
+    const stderr = new BoundedOutput(maxBytes, keepsTail);
     let timedOut = false;
     let settled = false;
 
@@ -93,8 +156,11 @@ export function execCommand(command: string, opts: ExecOptions): Promise<ExecRes
       clearTimeout(timer);
       resolve({
         exitCode,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        stdout: stdout.text(),
+        stderr: stderr.text(),
+        stdoutTotalBytes: stdout.totalBytes,
+        stderrTotalBytes: stderr.totalBytes,
+        truncated: stdout.isTruncated || stderr.isTruncated,
         durationMs: Date.now() - startedAt,
         timedOut,
       });
@@ -105,22 +171,11 @@ export function execCommand(command: string, opts: ExecOptions): Promise<ExecRes
       killProcessTree(child, () => finish(null));
     }, timeoutMs);
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdoutBytes >= maxBytes) return;
-      const slice = chunk.subarray(0, maxBytes - stdoutBytes);
-      stdoutChunks.push(slice);
-      stdoutBytes += slice.length;
-    });
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderrBytes >= maxBytes) return;
-      const slice = chunk.subarray(0, maxBytes - stderrBytes);
-      stderrChunks.push(slice);
-      stderrBytes += slice.length;
-    });
+    child.stdout?.on('data', (chunk: Buffer) => stdout.append(chunk));
+    child.stderr?.on('data', (chunk: Buffer) => stderr.append(chunk));
 
     child.on('error', (err) => {
-      stderrChunks.push(Buffer.from(err.message));
+      stderr.append(Buffer.from(err.message));
       finish(1);
     });
 
@@ -130,69 +185,36 @@ export function execCommand(command: string, opts: ExecOptions): Promise<ExecRes
   });
 }
 
+/**
+ * Execute a shell command with strict timeout, process-tree cleanup, and bounded output. Command logs put
+ * failures last, so over the cap the head and tail are kept and the middle is replaced by a marker.
+ */
+export function execCommand(command: string, opts: ExecOptions): Promise<ExecResult> {
+  const isWin = process.platform === 'win32';
+  const child = spawn(command, {
+    cwd: opts.cwd,
+    shell: opts.shell ?? true,
+    detached: !isWin,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return collectChildResult(child, opts.timeoutMs ?? 60000, opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES, true);
+}
+
+/**
+ * Run a program without a shell. Output over the cap keeps only its head: rg and git results are parsed
+ * line by line, and a head/tail seam could forge a match line.
+ */
 export function execArgs(
   cmd: string,
   args: string[],
   opts: { cwd: string; timeoutMs?: number; maxOutputBytes?: number },
 ): Promise<ExecResult> {
-  const timeoutMs = opts.timeoutMs ?? 15000;
-  const maxBytes = opts.maxOutputBytes ?? 128 * 1024;
-  const startedAt = Date.now();
-
-  return new Promise((resolve) => {
-    const child = spawn(cmd, args, {
-      cwd: opts.cwd,
-      shell: false,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let timedOut = false;
-    let settled = false;
-
-    const finish = (exitCode: number | null): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        exitCode,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf8'),
-        durationMs: Date.now() - startedAt,
-        timedOut,
-      });
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killProcessTree(child, () => finish(null));
-    }, timeoutMs);
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdoutBytes >= maxBytes) return;
-      const slice = chunk.subarray(0, maxBytes - stdoutBytes);
-      stdoutChunks.push(slice);
-      stdoutBytes += slice.length;
-    });
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderrBytes >= maxBytes) return;
-      const slice = chunk.subarray(0, maxBytes - stderrBytes);
-      stderrChunks.push(slice);
-      stderrBytes += slice.length;
-    });
-
-    child.on('error', (err) => {
-      stderrChunks.push(Buffer.from(err.message));
-      finish(1);
-    });
-
-    child.on('close', (code) => {
-      finish(code);
-    });
+  const child = spawn(cmd, args, {
+    cwd: opts.cwd,
+    shell: false,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
+  return collectChildResult(child, opts.timeoutMs ?? 15000, opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES, false);
 }

@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { capOutput, clampMaxChars } from '../core/budget.js';
+import { capOutput, clampMaxChars, clipLongLine } from '../core/budget.js';
 import { isBinaryBuffer } from '../core/fs-utils.js';
 import { resolveRootCwd, resolveSafePath } from '../core/safety.js';
 import type { McpToolDefinition, ToolCallResult, ToolHandlerContext } from '../mcp/server.js';
@@ -9,6 +9,11 @@ interface FileRangeRequest {
   path: string;
   ranges: Array<[number, number]>;
   symbols: string[];
+}
+
+/** A request with neither ranges nor symbols reads the whole file, bounded by the output budget. */
+function isWholeFileRequest(req: FileRangeRequest): boolean {
+  return req.ranges.length === 0 && req.symbols.length === 0;
 }
 
 interface IndexedSymbol {
@@ -21,6 +26,10 @@ const MAX_FILE_REQUESTS = 40;
 const MAX_RANGES_PER_FILE = 30;
 const MAX_SYMBOLS_PER_FILE = 30;
 const MAX_READ_FILE_BYTES = 8 * 1024 * 1024;
+const BLOCK_SEPARATOR = '\n\n';
+// Room kept after a whole-file block for later blocks' headers and the truncation footer.
+const WHOLE_FILE_RESERVE_CHARS = 200;
+const MIN_CLIPPED_LINE_CHARS = 80;
 const SPEC_RE = /^(.*):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/;
 
 function parseSpecString(spec: string): { ok: true; req: FileRangeRequest } | { ok: false; error: string } {
@@ -158,9 +167,6 @@ function normalizeRequests(args: Record<string, unknown>): {
       } else if (typeof obj.symbol === 'string' && obj.symbol.trim().length > 0) {
         symbols = [obj.symbol.trim()];
       }
-      if (ranges.length === 0 && symbols.length === 0) {
-        return { ok: false, error: `files[${i}] must provide ranges and/or symbols` };
-      }
       requests.push({ path: obj.path, ranges, symbols });
     }
   }
@@ -228,14 +234,11 @@ function normalizeRequests(args: Record<string, unknown>): {
       symbols = [args.symbol.trim()];
     }
 
-    if (ranges.length === 0 && symbols.length === 0) {
-      return { ok: false, error: 'Provide ranges, symbols/symbol, or startLine/endLine when using path' };
-    }
     requests.push({ path: args.path, ranges, symbols });
   }
 
   if (requests.length === 0) {
-    return { ok: false, error: 'Provide files, specs/spec, or path with ranges/symbols/startLine/endLine' };
+    return { ok: false, error: 'Provide files, specs/spec, or path (alone for the whole file, or with ranges/symbols/startLine/endLine)' };
   }
   if (requests.length > MAX_FILE_REQUESTS) {
     return { ok: false, error: `Too many file requests (${requests.length}); max is ${MAX_FILE_REQUESTS}` };
@@ -343,6 +346,39 @@ function formatRangeBlock(
   return `=== ${relPath}:${start}-${clampedEnd}${clampedNote}${labelSuffix} ===\n${formattedLines.join('\n')}`;
 }
 
+/**
+ * Render a whole file within `budgetChars`. When it does not fit, show the leading lines that do and name the
+ * exact range to read next, so a path-only read never fails and never silently drops the rest.
+ */
+function formatWholeFileBlock(relPath: string, lines: string[], budgetChars: number): string {
+  const totalLines = lines.length;
+  if (totalLines === 0) return `=== ${relPath} (0 lines) ===\n[empty file]`;
+
+  const width = String(totalLines).length;
+  const numbered = lines.map((line, i) => `${String(i + 1).padStart(width, ' ')} | ${line}`);
+  const fullHeader = `=== ${relPath}:1-${totalLines} (whole file, ${totalLines} lines) ===`;
+  const fullBlock = `${fullHeader}\n${numbered.join('\n')}`;
+  if (fullBlock.length <= budgetChars) return fullBlock;
+
+  const hintFor = (next: number): string =>
+    `[file continues: lines ${next}-${totalLines} not shown; read next with specs: ["${relPath}:${next}-${totalLines}"]]`;
+  const headerFor = (shown: number): string => `=== ${relPath}:1-${shown} (head of ${totalLines} lines) ===`;
+  const fixedChars = headerFor(totalLines).length + hintFor(totalLines).length + 2;
+  let shown = 0;
+  let bodyChars = 0;
+  while (shown < totalLines && fixedChars + bodyChars + numbered[shown]!.length + 1 <= budgetChars) {
+    bodyChars += numbered[shown]!.length + 1;
+    shown++;
+  }
+  // A first line longer than the whole budget would otherwise make the hint point back at line 1 forever.
+  if (shown === 0) {
+    const clipped = clipLongLine(numbered[0]!, Math.max(MIN_CLIPPED_LINE_CHARS, budgetChars - fixedChars));
+    return [headerFor(1), clipped, ...(totalLines > 1 ? [hintFor(2)] : [])].join('\n');
+  }
+  const body = numbered.slice(0, shown).join('\n');
+  return [headerFor(shown), body, hintFor(shown + 1)].join('\n');
+}
+
 function resolveSymbolBlock(
   relPath: string,
   lang: string,
@@ -384,7 +420,7 @@ function resolveSymbolBlock(
 export const readRangesTool: McpToolDefinition = {
   name: 'batch_read',
   description:
-    'Read targeted 1-based line ranges or named symbols across multiple files in one call using structured `files`, shorthand `specs` ("path:1-20,50-80"), or `path` + `symbols`/`ranges`.',
+    'Read targeted 1-based line ranges or named symbols across multiple files in one call using structured `files`, shorthand `specs` ("path:1-20,50-80"), or `path` + `symbols`/`ranges`. A `path` alone reads the whole file (head + next range if over budget).',
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   inputSchema: {
     type: 'object',
@@ -467,8 +503,10 @@ export const readRangesTool: McpToolDefinition = {
     }
     const targetCwd = rootRes.cwd;
 
+    const maxChars = clampMaxChars(typeof args.maxChars === 'number' ? args.maxChars : undefined);
     let hasSafetyError = false;
     const blocks: string[] = [];
+    const usedChars = (): number => blocks.reduce((sum, b) => sum + b.length + BLOCK_SEPARATOR.length, 0);
 
     for (const req of normalized.requests) {
       const safePath = resolveSafePath(targetCwd, req.path);
@@ -517,10 +555,13 @@ export const readRangesTool: McpToolDefinition = {
       for (const [start, end] of req.ranges) {
         blocks.push(formatRangeBlock(relPath, lines, start, end));
       }
+
+      if (isWholeFileRequest(req)) {
+        blocks.push(formatWholeFileBlock(relPath, lines, maxChars - usedChars() - WHOLE_FILE_RESERVE_CHARS));
+      }
     }
 
-    const maxChars = clampMaxChars(typeof args.maxChars === 'number' ? args.maxChars : undefined);
-    const capped = capOutput(blocks.join('\n\n'), maxChars);
+    const capped = capOutput(blocks.join(BLOCK_SEPARATOR), maxChars);
     return {
       content: [{ type: 'text', text: capped.text }],
       ...(hasSafetyError ? { isError: true } : {}),

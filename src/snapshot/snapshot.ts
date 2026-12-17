@@ -4,6 +4,11 @@ import path from 'node:path';
 import { capOutput } from '../core/budget.js';
 import { DEFAULT_SKIP_DIRS } from '../core/fs-utils.js';
 
+const TOOL_TIP =
+  'Tip: Use turnless MCP tools to save turns & tokens: batch_search (multi-query + read-only git), batch_outline (symbols), batch_read (multi-file slices, same-file sections via specs "a.ts:1-40,90-120", whole file by path), batch_edit (atomic multi-file + verify), batch_check (concurrent checks).';
+// capOutput clamps any budget below 200 up to 200, so a smaller remainder would overflow maxChars.
+const MIN_REST_CHARS = 200;
+
 export interface SnapshotOptions {
   maxChars?: number;
 }
@@ -118,7 +123,9 @@ export function buildWorkspaceSnapshot(cwd: string, opts: SnapshotOptions = {}):
     return `[turnless snapshot] Workspace path not found: ${resolvedCwd}`;
   }
 
-  const sections: string[] = [`[turnless workspace snapshot: ${path.basename(resolvedCwd)}]`];
+  // The tool tip leads and is never cut: it is the line that steers the agent toward the batch tools.
+  const lead = `[turnless workspace snapshot: ${path.basename(resolvedCwd)}]\n${TOOL_TIP}`;
+  const sections: string[] = [];
   if (isLinkedGitWorktree(resolvedCwd)) {
     sections.push(`Root: ${resolvedCwd} (git worktree — use relative paths)`);
   }
@@ -144,9 +151,7 @@ export function buildWorkspaceSnapshot(cwd: string, opts: SnapshotOptions = {}):
     sections.push(`Layout:\n${tree.map((item) => `  ${item}`).join('\n')}`);
   }
 
-  sections.push(
-    'Tip: Use turnless MCP tools to save turns & tokens: batch_search (multi-query + read-only git), batch_outline (symbols), batch_read (multi-file slices & symbols), batch_edit (atomic multi-file + verify), batch_check (concurrent checks).',
-  );
-
-  return capOutput(sections.join('\n'), maxChars).text;
+  const restBudget = maxChars - lead.length - 1;
+  if (sections.length === 0 || restBudget < MIN_REST_CHARS) return lead;
+  return `${lead}\n${capOutput(sections.join('\n'), restBudget).text}`;
 }

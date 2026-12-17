@@ -95,10 +95,10 @@ Mọi tool đều kiểm tra ranh giới thư mục `cwd` (`resolveSafePath`) v�
 
 | Tool | Công dụng | Tham số chính |
 | :--- | :--- | :--- |
-| `batch_search` | Chạy 1–20 truy vấn `text`, `regex`, `glob` (hỗ trợ `caseSensitive`), `fuzzy` (tìm đường dẫn file), hoặc `git` chỉ-đọc trong 1 lần gọi | `queries`, `cwd`, `maxChars` |
+| `batch_search` | Chạy 1–20 truy vấn `text`, `regex`, `glob` (hỗ trợ `caseSensitive`), `fuzzy` (tìm đường dẫn file), hoặc `git` chỉ-đọc (không bắt buộc tiền tố `git`, `timeoutSec` theo từng truy vấn, mặc định 30 giây) trong 1 lần gọi | `queries`, `cwd`, `maxChars` |
 | `batch_outline` | Trích xuất cấu trúc symbol và dải dòng `[startLine, endLine]` (1-based) cho 1–40 file (TS/JS, Python, Go, Rust, Java/C#/PHP, MD, JSON, YAML, CSS, HTML) | `paths`, `cwd`, `maxChars` |
-| `batch_read` | Đọc nhiều đoạn dòng (`files`/`specs`) và/hoặc tra cứu `symbols` (`"fn"`, `"Class.method"`) trong 1 lần đọc mỗi file, báo rõ trùng tên và gợi ý gần nhất | `files` / `specs`, `symbols`, `cwd`, `maxChars` |
-| `batch_edit` | Sửa/tạo nhiều file nguyên tử (`dryRun`, giữ nguyên CRLF/LF, rollback khi lỗi ghi) + tùy chọn chạy `verify` ngay sau khi sửa | `edits`, `dryRun`, `verify`, `verifyTimeoutSec`, `maxChars` |
+| `batch_read` | Đọc nhiều đoạn dòng (`files`/`specs`) và/hoặc tra cứu `symbols` (`"fn"`, `"Class.method"`) trong 1 lần đọc mỗi file, báo rõ trùng tên và gợi ý gần nhất; chỉ truyền `path` thì đọc cả file (vượt ngân sách thì trả phần đầu kèm dải dòng đọc tiếp) | `files` / `specs`, `path`, `symbols`, `cwd`, `maxChars` |
+| `batch_edit` | Sửa/tạo nhiều file nguyên tử (`dryRun`, giữ nguyên CRLF/LF, rollback khi lỗi ghi) + tùy chọn chạy `verify` ngay sau khi sửa (verify lỗi thì vẫn giữ thay đổi; dòng đầu output báo trạng thái ghi/verify/rollback) | `edits`, `dryRun`, `verify`, `verifyTimeoutSec`, `maxChars` |
 | `batch_check` | Chạy đồng thời 1–12 lệnh (`concurrency` 1–8) với đầu ra `compact` gọn lỗi hoặc `full` | `commands`, `concurrency`, `timeoutSec`, `outputMode`, `maxChars` |
 
 ---

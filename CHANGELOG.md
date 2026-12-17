@@ -2,6 +2,25 @@
 
 All notable changes to `turnless` will be documented in this file.
 
+## [0.2.4] - 2026-12-17
+
+### Security
+- **`batch_search` git:** Blocked `git grep -O` / `--open-files-in-pager`, which ran an arbitrary program from a "read-only" query, and any abbreviation of a dangerous long flag (git accepts unique prefixes such as `--open-files-in-p` or `--outp`). `remote -v` output now masks credentials embedded in URLs.
+
+### Fixed
+- **`batch_search` (rg):** Backslashes in matched code are kept; only file paths are normalized to `/` (via `rg --path-separator /`).
+- **`batch_check` / `batch_edit` verify:** Logs over 128 KiB keep their head and tail instead of only the head, so a final error line still shows, with an `[output truncated: … bytes total …]` notice. Very long single lines are clipped in the middle so they cannot push the error out of the budget. `rg`/`git` output keeps head-only capping so parsed lines are never split at a seam.
+- **`batch_read`:** A `path` with no ranges or symbols reads the whole file; over budget it returns the head plus the exact `specs` range to read next (no more "must provide ranges and/or symbols" error).
+- **`batch_search` git:** Accepts a leading `git` (`git status --short`), allows `rev-list` and `remote` / `remote -v`, and takes a per-query `timeoutSec` (default raised from 10 s to 30 s, max 120 s). Write commands stay blocked.
+- **`batch_edit`:** Every response starts with `Status: write=…; verify=…; rollback=…`; the description now says rollback covers failed disk writes only and a failed `verify` keeps the edits. The verify result is kept whole when a large diff preview must be cut.
+- **Output budget:** Truncated responses now fit inside `maxChars` including the footer.
+- **`batch_outline`:** A missing file sets `isError`; files without a parser report `unsupported file type` instead of `no symbols found`.
+
+### Changed
+- **Claude:** `batch_read` now carries `anthropic/alwaysLoad` alongside `batch_search` (edit and check stay deferred). Server instructions and routing rules name all 5 tools and show the "several sections of the same file → one `specs` entry" pattern; the workspace snapshot puts the tool tip first and never cuts it. `doctor --host claude` names expected vs actual `alwaysLoad` tools on mismatch.
+- **`batch_search` schema:** The top-level single-query shorthand lists only `type`, `pattern`, and `path` (other fields are still accepted) to keep Claude `tools/list` under 8,000 bytes.
+- **CI:** Installs ripgrep so the rg output test runs on every OS.
+
 ## [0.2.3] - 2026-12-04
 
 ### Fixed

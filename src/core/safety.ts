@@ -310,7 +310,11 @@ const ALLOWED_GIT_SUBCOMMANDS = new Set([
   'tag',
   'stash',
   'grep',
+  'rev-list',
+  'remote',
 ]);
+
+const ALLOWED_REMOTE_FLAGS = new Set(['-v', '--verbose']);
 
 const DISALLOWED_GIT_FLAGS = new Set([
   '-d',
@@ -340,7 +344,21 @@ const DISALLOWED_GIT_FLAGS = new Set([
   '--unset-upstream',
   '--set-upstream-to',
   '--edit-description',
+  // `git grep -O<cmd>` / `--open-files-in-pager=<cmd>` runs an arbitrary program.
+  '-O',
+  '--open-files-in-pager',
 ]);
+
+// Git accepts any unambiguous prefix of a long option (`--open-files-in-p` = `--open-files-in-pager`), so an
+// exact-match denylist is not enough for long flags that run programs or write files.
+const DANGEROUS_LONG_GIT_FLAGS = [...DISALLOWED_GIT_FLAGS].filter((f) => f.startsWith('--'));
+// Real options that happen to be a prefix of a dangerous one; git matches them exactly, not as abbreviations.
+const EXACT_SAFE_LONG_GIT_FLAGS = new Set(['--text']);
+
+function isAbbreviatedDangerousLongFlag(token: string): boolean {
+  if (!token.startsWith('--') || token.length < 4 || EXACT_SAFE_LONG_GIT_FLAGS.has(token)) return false;
+  return DANGEROUS_LONG_GIT_FLAGS.some((flag) => flag.startsWith(token));
+}
 
 function expandFlagTokens(arg: string): string[] {
   const flagName = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
@@ -403,7 +421,8 @@ export function validateReadOnlyGitArgs(rawArgs: string): GitArgsValidation {
     return { ok: false, error: tokenized.error };
   }
 
-  const args = tokenized.args;
+  // Agents often copy the full shell form ("git status --short"); the leading program name adds nothing.
+  const args = tokenized.args[0] === 'git' ? tokenized.args.slice(1) : tokenized.args;
   if (args.length === 0) {
     return { ok: false, error: 'Git query must specify a read-only subcommand (e.g. "status --short")' };
   }
@@ -415,7 +434,7 @@ export function validateReadOnlyGitArgs(rawArgs: string): GitArgsValidation {
 
   for (const arg of args) {
     for (const token of expandFlagTokens(arg)) {
-      if (DISALLOWED_GIT_FLAGS.has(token)) {
+      if (DISALLOWED_GIT_FLAGS.has(token) || isAbbreviatedDangerousLongFlag(token)) {
         return { ok: false, error: `Disallowed git flag: ${token}` };
       }
       if (token.startsWith('--output') || token.startsWith('--exec')) {
@@ -428,6 +447,14 @@ export function validateReadOnlyGitArgs(rawArgs: string): GitArgsValidation {
     const stashSub = args[1];
     if (stashSub !== 'list' && stashSub !== 'show') {
       return { ok: false, error: 'Only "stash list" and "stash show" are allowed' };
+    }
+  }
+
+  // `remote` subcommands (add, remove, set-url, prune, update) change config or hit the network; only listing is allowed.
+  if (subcommand === 'remote') {
+    const rest = args.slice(1);
+    if (rest.some((a) => !ALLOWED_REMOTE_FLAGS.has(a))) {
+      return { ok: false, error: 'Only "remote" and "remote -v" are allowed' };
     }
   }
 

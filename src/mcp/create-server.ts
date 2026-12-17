@@ -17,7 +17,9 @@ export const CLAUDE_ROUTING_INSTRUCTIONS_PREFIX =
   'For 2+ independent searches, use one `batch_search` call with `queries[]` instead of separate Grep, Glob, or shell searches.';
 
 export const CLAUDE_ROUTING_INSTRUCTIONS =
-  `${CLAUDE_ROUTING_INSTRUCTIONS_PREFIX} Each query defaults to exact text with \`outputMode: "content"\` (\`file:line\` snippets) and accepts \`path\` and \`maxResults\`.`;
+  `${CLAUDE_ROUTING_INSTRUCTIONS_PREFIX} Each query defaults to exact text with \`outputMode: "content"\` (\`file:line\` snippets) and accepts \`path\` and \`maxResults\`.`
+  + ' 2+ files or sections of the same file: one `batch_read`, `specs: ["a.ts:1-40,90-120"]`.'
+  + ' Deferred: `batch_outline`, `batch_edit`, `batch_check`.';
 
 function buildInstructionsProvider(
   defaultCwd: string,

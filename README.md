@@ -95,10 +95,10 @@ Every tool enforces workspace `cwd` containment (`resolveSafePath`) and output b
 
 | Tool | Purpose | Key Inputs |
 | :--- | :--- | :--- |
-| `batch_search` | Run 1–20 `text`, `regex`, `glob` (with `caseSensitive`), `fuzzy` (path-only), or read-only `git` queries in one call | `queries`, `cwd`, `maxChars` |
+| `batch_search` | Run 1–20 `text`, `regex`, `glob` (with `caseSensitive`), `fuzzy` (path-only), or read-only `git` queries (leading `git` optional, per-query `timeoutSec`, default 30 s) in one call | `queries`, `cwd`, `maxChars` |
 | `batch_outline` | Extract 1-based `[startLine, endLine]` symbol ranges across 1–40 files (TS/JS, Python, Go, Rust, Java/C#/PHP, MD, JSON, YAML, CSS, HTML) | `paths`, `cwd`, `maxChars` |
-| `batch_read` | Read targeted line ranges (`files`/`specs`) and/or named `symbols` (`"fn"`, `"Class.method"`) in one read per file with ambiguity & closest-name reporting | `files` / `specs`, `symbols`, `cwd`, `maxChars` |
-| `batch_edit` | Atomic multi-file hunks/creates (`dryRun`, CRLF/LF preservation, full rollback on write error) + optional inline `verify` command | `edits`, `dryRun`, `verify`, `verifyTimeoutSec`, `maxChars` |
+| `batch_read` | Read targeted line ranges (`files`/`specs`) and/or named `symbols` (`"fn"`, `"Class.method"`) in one read per file with ambiguity & closest-name reporting; a bare `path` reads the whole file (head + next range when over budget) | `files` / `specs`, `path`, `symbols`, `cwd`, `maxChars` |
+| `batch_edit` | Atomic multi-file hunks/creates (`dryRun`, CRLF/LF preservation, full rollback on write error) + optional inline `verify` command (a failed verify keeps the edits; first output line reports write/verify/rollback) | `edits`, `dryRun`, `verify`, `verifyTimeoutSec`, `maxChars` |
 | `batch_check` | Run 1–12 non-interactive commands concurrently (`concurrency` 1–8) with `compact` error-focused or `full` output | `commands`, `concurrency`, `timeoutSec`, `outputMode`, `maxChars` |
 
 ---
