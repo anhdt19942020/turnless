@@ -50,9 +50,9 @@ const DEFAULT_VERIFY_TIMEOUT_SEC = 60;
 const NOTHING_WRITTEN_STATUS = 'Status: write=none (rejected before writing); verify=not run; rollback=none';
 
 function errorResult(message: string, statusLine = NOTHING_WRITTEN_STATUS): ToolCallResult {
-  // Messages can echo paths and rollback errors; the status line leads, so a cut never removes it.
+  // The status line leads, so the handler's budget cut never removes it.
   return {
-    content: [{ type: 'text', text: capOutput(`${statusLine}\n${message}`).text }],
+    content: [{ type: 'text', text: `${statusLine}\n${message}` }],
     isError: true,
   };
 }
@@ -465,6 +465,186 @@ const HUNK_ITEM_SCHEMA = {
   },
 } as const;
 
+async function applyEditsUncapped(
+  args: Record<string, unknown>,
+  defaultCwd: string,
+  context?: ToolHandlerContext,
+): Promise<ToolCallResult> {
+  if (args.edits !== undefined && !Array.isArray(args.edits)) {
+    return errorResult('edits must be an array');
+  }
+
+  let rawEdits: unknown[] | null = null;
+  if (Array.isArray(args.edits)) {
+    rawEdits = args.edits;
+  } else if (typeof args.path === 'string' || typeof args.file_path === 'string') {
+    rawEdits = [args];
+  }
+
+  if (!rawEdits || rawEdits.length === 0 || rawEdits.length > MAX_EDITS) {
+    return errorResult(`Provide edits (1..${MAX_EDITS} entries) or top-level path with create/hunks`);
+  }
+
+  const candidatePaths = rawEdits
+    .map((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined;
+      const rec = entry as Record<string, unknown>;
+      return typeof rec.path === 'string'
+        ? rec.path
+        : (typeof rec.file_path === 'string' ? rec.file_path : undefined);
+    })
+    .filter((p): p is string => typeof p === 'string');
+
+  const rootRes = resolveRootCwd(args.cwd, defaultCwd, {
+    multiWorkspace: context?.multiWorkspace,
+    candidatePaths,
+  });
+  if (!rootRes.ok) {
+    return errorResult(rootRes.error);
+  }
+  const safeCwd = rootRes.cwd;
+
+  if (args.dryRun !== undefined && typeof args.dryRun !== 'boolean') {
+    return errorResult('dryRun must be a boolean');
+  }
+  const dryRun = args.dryRun === true;
+
+  let verifyCmd: string | undefined;
+  if (args.verify !== undefined) {
+    if (typeof args.verify !== 'string') {
+      return errorResult('verify must be a string');
+    }
+    const safety = checkCommandSafety(args.verify);
+    if (!safety.allowed) {
+      return errorResult(`Blocked verify command (${safety.rule ?? 'unsafe'}): ${safety.reason ?? 'disallowed'}`);
+    }
+    verifyCmd = args.verify;
+  }
+
+  let verifyTimeoutMs = DEFAULT_VERIFY_TIMEOUT_SEC * 1000;
+  if (args.verifyTimeoutSec !== undefined) {
+    if (typeof args.verifyTimeoutSec !== 'number' || !Number.isFinite(args.verifyTimeoutSec) || args.verifyTimeoutSec <= 0) {
+      return errorResult('verifyTimeoutSec must be a positive number');
+    }
+    verifyTimeoutMs = Math.min(
+      Math.max(Math.round(args.verifyTimeoutSec * 1000), MIN_VERIFY_TIMEOUT_MS),
+      MAX_VERIFY_TIMEOUT_MS,
+    );
+  }
+
+  const maxChars = typeof args.maxChars === 'number' ? args.maxChars : undefined;
+
+  // Phase 1: In-memory validation & planning (zero disk writes)
+  const plans: PlannedWrite[] = [];
+  const seenPaths = new Set<string>();
+
+  for (let i = 0; i < rawEdits.length; i++) {
+    const entry = rawEdits[i] as (EditEntryInput & Record<string, unknown>) | null;
+    if (!entry || typeof entry !== 'object') {
+      return errorResult(`Invalid edit entry at index ${i}`);
+    }
+
+    const rawEntryPath = entry.path ?? entry.file_path;
+    const pathCheck = resolveSafePath(safeCwd, rawEntryPath as string);
+    if (!pathCheck.ok) {
+      return errorResult(pathCheck.error);
+    }
+
+    const dedupKey = process.platform === 'win32' ? pathCheck.resolved.toLowerCase() : pathCheck.resolved;
+    if (seenPaths.has(dedupKey)) {
+      return errorResult(`Duplicate path in edits batch: ${pathCheck.relative}; combine hunks into one entry`);
+    }
+    seenPaths.add(dedupKey);
+
+    const hasCreate = entry.create !== undefined;
+    const hasInlineHunkFields =
+      entry.target !== undefined ||
+      entry.old_string !== undefined ||
+      entry.oldText !== undefined ||
+      entry.replacement !== undefined ||
+      entry.new_string !== undefined ||
+      entry.newText !== undefined;
+    const inlineHunk =
+      entry.hunks === undefined && hasInlineHunkFields
+        ? [{
+            target: entry.target,
+            old_string: entry.old_string,
+            oldText: entry.oldText,
+            replacement: entry.replacement,
+            new_string: entry.new_string,
+            newText: entry.newText,
+            startLine: entry.startLine,
+            endLine: entry.endLine,
+            replaceAll: entry.replaceAll,
+          }]
+        : entry.hunks;
+    const hasHunks = inlineHunk !== undefined;
+    if (hasCreate === hasHunks) {
+      return errorResult(`Edit for ${pathCheck.relative} must provide exactly one of create or hunks`);
+    }
+
+    const planned = hasCreate
+      ? validateAndPlanCreate(entry.create, entry.overwrite, pathCheck.relative, pathCheck.resolved)
+      : validateAndPlanHunks(inlineHunk, pathCheck.relative, pathCheck.resolved);
+
+    if (!planned.ok) {
+      return errorResult(planned.error);
+    }
+    plans.push(planned.plan);
+  }
+
+  // Phase 2: Atomic disk commit with rollback on any failure
+  if (!dryRun) {
+    const written: PlannedWrite[] = [];
+    for (const plan of plans) {
+      try {
+        writeFileAtomic(plan.absPath, plan.finalContent);
+        written.push(plan);
+      } catch (err) {
+        const rollbackErrors = rollbackWrites(written);
+        const rollbackState = rollbackErrors.length === 0 ? `done (${written.length} file(s) restored)` : 'failed';
+        const rollbackNote = rollbackErrors.length === 0
+          ? `Rolled back ${written.length} prior write(s).`
+          : `Rollback errors: ${rollbackErrors.join('; ')}`;
+        return errorResult(
+          `Write failed on ${plan.relPath}: ${(err as Error).message}. ${rollbackNote}`,
+          formatStatusLine('failed', 'not run', rollbackState),
+        );
+      }
+    }
+  }
+
+  const totalHunks = plans.reduce((acc, p) => acc + p.hunksApplied, 0);
+  const prefix = dryRun ? '[DRY RUN] ' : '';
+  const sections: string[] = [
+    `${prefix}Applied ${plans.length} file(s), ${totalHunks} hunk(s) (dryRun=${dryRun})`,
+  ];
+
+  for (const plan of plans) {
+    const label = plan.mode === 'edit' ? `${plan.hunksApplied} hunk(s)` : plan.mode;
+    sections.push(`\n--- ${plan.relPath} (${label}) ---\n${plan.diffPreview}`);
+  }
+
+  // Phase 3: Inline verify
+  let verifyFailed = false;
+  let verifyState = dryRun ? 'not run (dry run)' : 'not requested';
+  let verifySection = '';
+  if (verifyCmd !== undefined && !dryRun) {
+    const verifyResult = await execCommand(verifyCmd, { cwd: safeCwd, timeoutMs: verifyTimeoutMs });
+    verifyFailed = verifyResult.timedOut || verifyResult.exitCode !== 0;
+    verifyState = verifyResult.timedOut ? 'timed out' : verifyFailed ? 'fail' : 'pass';
+    verifySection = formatVerifyOutput(verifyCmd, verifyResult);
+  }
+
+  const writeState = dryRun ? 'dry run (nothing written)' : 'applied';
+  const rollbackState = verifyFailed ? 'none (edits kept on disk)' : 'none';
+  const statusLine = formatStatusLine(writeState, verifyState, rollbackState);
+  return {
+    content: [{ type: 'text', text: composeEditReport(statusLine, sections.join('\n'), verifySection, maxChars) }],
+    isError: verifyFailed,
+  };
+}
+
 export const applyEditsTool: McpToolDefinition = {
   name: 'batch_edit',
   description:
@@ -517,178 +697,9 @@ export const applyEditsTool: McpToolDefinition = {
     defaultCwd: string,
     context?: ToolHandlerContext,
   ): Promise<ToolCallResult> {
-    if (args.edits !== undefined && !Array.isArray(args.edits)) {
-      return errorResult('edits must be an array');
-    }
-
-    let rawEdits: unknown[] | null = null;
-    if (Array.isArray(args.edits)) {
-      rawEdits = args.edits;
-    } else if (typeof args.path === 'string' || typeof args.file_path === 'string') {
-      rawEdits = [args];
-    }
-
-    if (!rawEdits || rawEdits.length === 0 || rawEdits.length > MAX_EDITS) {
-      return errorResult(`Provide edits (1..${MAX_EDITS} entries) or top-level path with create/hunks`);
-    }
-
-    const candidatePaths = rawEdits
-      .map((entry) => {
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined;
-        const rec = entry as Record<string, unknown>;
-        return typeof rec.path === 'string'
-          ? rec.path
-          : (typeof rec.file_path === 'string' ? rec.file_path : undefined);
-      })
-      .filter((p): p is string => typeof p === 'string');
-
-    const rootRes = resolveRootCwd(args.cwd, defaultCwd, {
-      multiWorkspace: context?.multiWorkspace,
-      candidatePaths,
-    });
-    if (!rootRes.ok) {
-      return errorResult(rootRes.error);
-    }
-    const safeCwd = rootRes.cwd;
-
-    if (args.dryRun !== undefined && typeof args.dryRun !== 'boolean') {
-      return errorResult('dryRun must be a boolean');
-    }
-    const dryRun = args.dryRun === true;
-
-    let verifyCmd: string | undefined;
-    if (args.verify !== undefined) {
-      if (typeof args.verify !== 'string') {
-        return errorResult('verify must be a string');
-      }
-      const safety = checkCommandSafety(args.verify);
-      if (!safety.allowed) {
-        return errorResult(`Blocked verify command (${safety.rule ?? 'unsafe'}): ${safety.reason ?? 'disallowed'}`);
-      }
-      verifyCmd = args.verify;
-    }
-
-    let verifyTimeoutMs = DEFAULT_VERIFY_TIMEOUT_SEC * 1000;
-    if (args.verifyTimeoutSec !== undefined) {
-      if (typeof args.verifyTimeoutSec !== 'number' || !Number.isFinite(args.verifyTimeoutSec) || args.verifyTimeoutSec <= 0) {
-        return errorResult('verifyTimeoutSec must be a positive number');
-      }
-      verifyTimeoutMs = Math.min(
-        Math.max(Math.round(args.verifyTimeoutSec * 1000), MIN_VERIFY_TIMEOUT_MS),
-        MAX_VERIFY_TIMEOUT_MS,
-      );
-    }
-
+    // Every path, including rejections that echo paths or rollback errors, answers within the caller's budget.
+    const result = await applyEditsUncapped(args, defaultCwd, context);
     const maxChars = typeof args.maxChars === 'number' ? args.maxChars : undefined;
-
-    // Phase 1: In-memory validation & planning (zero disk writes)
-    const plans: PlannedWrite[] = [];
-    const seenPaths = new Set<string>();
-
-    for (let i = 0; i < rawEdits.length; i++) {
-      const entry = rawEdits[i] as (EditEntryInput & Record<string, unknown>) | null;
-      if (!entry || typeof entry !== 'object') {
-        return errorResult(`Invalid edit entry at index ${i}`);
-      }
-
-      const rawEntryPath = entry.path ?? entry.file_path;
-      const pathCheck = resolveSafePath(safeCwd, rawEntryPath as string);
-      if (!pathCheck.ok) {
-        return errorResult(pathCheck.error);
-      }
-
-      const dedupKey = process.platform === 'win32' ? pathCheck.resolved.toLowerCase() : pathCheck.resolved;
-      if (seenPaths.has(dedupKey)) {
-        return errorResult(`Duplicate path in edits batch: ${pathCheck.relative}; combine hunks into one entry`);
-      }
-      seenPaths.add(dedupKey);
-
-      const hasCreate = entry.create !== undefined;
-      const hasInlineHunkFields =
-        entry.target !== undefined ||
-        entry.old_string !== undefined ||
-        entry.oldText !== undefined ||
-        entry.replacement !== undefined ||
-        entry.new_string !== undefined ||
-        entry.newText !== undefined;
-      const inlineHunk =
-        entry.hunks === undefined && hasInlineHunkFields
-          ? [{
-              target: entry.target,
-              old_string: entry.old_string,
-              oldText: entry.oldText,
-              replacement: entry.replacement,
-              new_string: entry.new_string,
-              newText: entry.newText,
-              startLine: entry.startLine,
-              endLine: entry.endLine,
-              replaceAll: entry.replaceAll,
-            }]
-          : entry.hunks;
-      const hasHunks = inlineHunk !== undefined;
-      if (hasCreate === hasHunks) {
-        return errorResult(`Edit for ${pathCheck.relative} must provide exactly one of create or hunks`);
-      }
-
-      const planned = hasCreate
-        ? validateAndPlanCreate(entry.create, entry.overwrite, pathCheck.relative, pathCheck.resolved)
-        : validateAndPlanHunks(inlineHunk, pathCheck.relative, pathCheck.resolved);
-
-      if (!planned.ok) {
-        return errorResult(planned.error);
-      }
-      plans.push(planned.plan);
-    }
-
-    // Phase 2: Atomic disk commit with rollback on any failure
-    if (!dryRun) {
-      const written: PlannedWrite[] = [];
-      for (const plan of plans) {
-        try {
-          writeFileAtomic(plan.absPath, plan.finalContent);
-          written.push(plan);
-        } catch (err) {
-          const rollbackErrors = rollbackWrites(written);
-          const rollbackState = rollbackErrors.length === 0 ? `done (${written.length} file(s) restored)` : 'failed';
-          const rollbackNote = rollbackErrors.length === 0
-            ? `Rolled back ${written.length} prior write(s).`
-            : `Rollback errors: ${rollbackErrors.join('; ')}`;
-          return errorResult(
-            `Write failed on ${plan.relPath}: ${(err as Error).message}. ${rollbackNote}`,
-            formatStatusLine('failed', 'not run', rollbackState),
-          );
-        }
-      }
-    }
-
-    const totalHunks = plans.reduce((acc, p) => acc + p.hunksApplied, 0);
-    const prefix = dryRun ? '[DRY RUN] ' : '';
-    const sections: string[] = [
-      `${prefix}Applied ${plans.length} file(s), ${totalHunks} hunk(s) (dryRun=${dryRun})`,
-    ];
-
-    for (const plan of plans) {
-      const label = plan.mode === 'edit' ? `${plan.hunksApplied} hunk(s)` : plan.mode;
-      sections.push(`\n--- ${plan.relPath} (${label}) ---\n${plan.diffPreview}`);
-    }
-
-    // Phase 3: Inline verify
-    let verifyFailed = false;
-    let verifyState = dryRun ? 'not run (dry run)' : 'not requested';
-    let verifySection = '';
-    if (verifyCmd !== undefined && !dryRun) {
-      const verifyResult = await execCommand(verifyCmd, { cwd: safeCwd, timeoutMs: verifyTimeoutMs });
-      verifyFailed = verifyResult.timedOut || verifyResult.exitCode !== 0;
-      verifyState = verifyResult.timedOut ? 'timed out' : verifyFailed ? 'fail' : 'pass';
-      verifySection = formatVerifyOutput(verifyCmd, verifyResult);
-    }
-
-    const writeState = dryRun ? 'dry run (nothing written)' : 'applied';
-    const rollbackState = verifyFailed ? 'none (edits kept on disk)' : 'none';
-    const statusLine = formatStatusLine(writeState, verifyState, rollbackState);
-    return {
-      content: [{ type: 'text', text: composeEditReport(statusLine, sections.join('\n'), verifySection, maxChars) }],
-      isError: verifyFailed,
-    };
+    return { ...result, content: result.content.map((part) => (part.type === 'text' ? { ...part, text: capOutput(part.text, maxChars).text } : part)) };
   },
 };

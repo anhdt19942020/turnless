@@ -603,7 +603,7 @@ const CONFIG_NO_MATCH_EXIT_CODE = 1;
  */
 async function disabledFilterDriverConfig(gitCwd: string): Promise<{ ok: true; overrides: string[] } | { ok: false; error: string }> {
   const res = await execArgs('git', ['config', '--get-regexp', '^filter\\.'], { cwd: gitCwd, timeoutMs: 5000, env: SAFE_GIT_ENV });
-  if (res.timedOut || res.truncated) {
+  if (res.failedToStart || res.timedOut || res.truncated) {
     return { ok: false, error: 'Refusing git query: could not read the repo filter-driver config in full' };
   }
   if (res.exitCode === CONFIG_NO_MATCH_EXIT_CODE) return { ok: true, overrides: [] };

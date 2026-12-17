@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { capOutput, clampMaxChars, clipLongLine } from '../core/budget.js';
+import { capOutput, clampMaxChars, clipLongLine, MIN_MAX_CHARS } from '../core/budget.js';
 import { isBinaryBuffer } from '../core/fs-utils.js';
 import { resolveRootCwd, resolveSafePath } from '../core/safety.js';
 import type { McpToolDefinition, ToolCallResult, ToolHandlerContext } from '../mcp/server.js';
@@ -350,7 +350,7 @@ function formatRangeBlock(
  * Render a whole file within `budgetChars`. When it does not fit, show the leading lines that do and name the
  * exact range to read next, so a path-only read never fails and never silently drops the rest.
  */
-function formatWholeFileBlock(relPath: string, lines: string[], budgetChars: number): string {
+function formatWholeFileBlock(relPath: string, lines: string[], budgetChars: number): string | undefined {
   const totalLines = lines.length;
   if (totalLines === 0) return `=== ${relPath} (0 lines) ===\n[empty file]`;
 
@@ -364,10 +364,8 @@ function formatWholeFileBlock(relPath: string, lines: string[], budgetChars: num
     `[file continues: lines ${next}-${totalLines} not shown; read next with specs: ["${relPath}:${next}-${totalLines}"]]`;
   const headerFor = (shown: number): string => `=== ${relPath}:1-${shown} (head of ${totalLines} lines) ===`;
   const fixedChars = headerFor(totalLines).length + hintFor(totalLines).length + 2;
-  // Too little room for even a clipped first line: a pointer alone, so the final cut cannot drop the hint.
-  if (budgetChars < fixedChars + MIN_CLIPPED_LINE_CHARS) {
-    return `[${relPath}: ${totalLines} lines not shown (output budget used); read with specs: ["${relPath}:1-${totalLines}"]]`;
-  }
+  // Too little room for even a clipped first line: the caller lists the file in one shared read-next line.
+  if (budgetChars < fixedChars + MIN_CLIPPED_LINE_CHARS) return undefined;
   let shown = 0;
   let bodyChars = 0;
   while (shown < totalLines && fixedChars + bodyChars + numbered[shown]!.length + 1 <= budgetChars) {
@@ -381,6 +379,20 @@ function formatWholeFileBlock(relPath: string, lines: string[], budgetChars: num
   }
   const body = numbered.slice(0, shown).join('\n');
   return [headerFor(shown), body, hintFor(shown + 1)].join('\n');
+}
+
+/**
+ * Whole files that got no room are named once, in a final line the budget cut cannot reach: the blocks give up
+ * the space it needs. When even that leaves less than the smallest block budget, the read-next line wins.
+ */
+function joinWithReadNextLine(blocks: readonly string[], unreadSpecs: readonly string[], maxChars: number): string {
+  const body = blocks.join(BLOCK_SEPARATOR);
+  if (unreadSpecs.length === 0) return capOutput(body, maxChars).text;
+  const readNext = `[output budget used; read next with specs: ${JSON.stringify(unreadSpecs)}]`;
+  const bodyBudget = maxChars - readNext.length - BLOCK_SEPARATOR.length;
+  if (body.length <= bodyBudget) return body.length === 0 ? readNext : `${body}${BLOCK_SEPARATOR}${readNext}`;
+  if (bodyBudget < MIN_MAX_CHARS) return capOutput(readNext, maxChars).text;
+  return `${capOutput(body, bodyBudget).text}${BLOCK_SEPARATOR}${readNext}`;
 }
 
 function resolveSymbolBlock(
@@ -510,6 +522,7 @@ export const readRangesTool: McpToolDefinition = {
     const maxChars = clampMaxChars(typeof args.maxChars === 'number' ? args.maxChars : undefined);
     let hasSafetyError = false;
     const blocks: string[] = [];
+    const unreadSpecs: string[] = [];
     const usedChars = (): number => blocks.reduce((sum, b) => sum + b.length + BLOCK_SEPARATOR.length, 0);
 
     for (const req of normalized.requests) {
@@ -563,13 +576,17 @@ export const readRangesTool: McpToolDefinition = {
       if (isWholeFileRequest(req)) {
         const isLastRequest = req === normalized.requests[normalized.requests.length - 1];
         const reserve = isLastRequest ? 0 : WHOLE_FILE_RESERVE_CHARS;
-        blocks.push(formatWholeFileBlock(relPath, lines, maxChars - usedChars() - reserve));
+        const block = formatWholeFileBlock(relPath, lines, maxChars - usedChars() - reserve);
+        if (block === undefined) {
+          unreadSpecs.push(`${relPath}:1-${lines.length}`);
+        } else {
+          blocks.push(block);
+        }
       }
     }
 
-    const capped = capOutput(blocks.join(BLOCK_SEPARATOR), maxChars);
     return {
-      content: [{ type: 'text', text: capped.text }],
+      content: [{ type: 'text', text: joinWithReadNextLine(blocks, unreadSpecs, maxChars) }],
       ...(hasSafetyError ? { isError: true } : {}),
     };
   },

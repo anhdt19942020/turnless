@@ -390,7 +390,7 @@ const SUBCOMMAND_REFUSED_FLAGS: Readonly<Record<string, RefusedFlags>> = {
   },
   'ls-files': {
     short: ['-X'],
-    long: ['--exclude-from'],
+    long: ['--exclude-from', '--exclude-per-directory'],
     exactSafe: new Set(['--exclude']),
     reason: 'reads a file outside the repository',
   },

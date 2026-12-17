@@ -9,6 +9,8 @@ export interface ExecResult {
   stderrTotalBytes: number;
   /** True when stdout or stderr exceeded the byte cap and its middle was replaced by a marker. */
   truncated: boolean;
+  /** True when the program never ran (spawn threw or emitted an error), so `exitCode` is not the program's own. */
+  failedToStart: boolean;
   durationMs: number;
   timedOut: boolean;
 }
@@ -150,6 +152,7 @@ function collectChildResult(
     const stderr = new BoundedOutput(maxBytes, keepsTail);
     let timedOut = false;
     let settled = false;
+    let failedToStart = false;
 
     const finish = (exitCode: number | null): void => {
       if (settled) return;
@@ -162,6 +165,7 @@ function collectChildResult(
         stdoutTotalBytes: stdout.totalBytes,
         stderrTotalBytes: stderr.totalBytes,
         truncated: stdout.isTruncated || stderr.isTruncated,
+        failedToStart,
         durationMs: Date.now() - startedAt,
         timedOut,
       });
@@ -176,6 +180,8 @@ function collectChildResult(
     child.stderr?.on('data', (chunk: Buffer) => stderr.append(chunk));
 
     child.on('error', (err) => {
+      // Without a pid the program never ran (ENOENT, EACCES); a later error is about signalling a live child.
+      failedToStart = child.pid === undefined;
       stderr.append(Buffer.from(err.message));
       finish(1);
     });
@@ -201,6 +207,7 @@ function spawnOrFailure(start: () => ChildProcess): ChildProcess | ExecResult {
       stdoutTotalBytes: 0,
       stderrTotalBytes: 0,
       truncated: false,
+      failedToStart: true,
       durationMs: 0,
       timedOut: false,
     };

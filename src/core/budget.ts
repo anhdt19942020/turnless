@@ -1,20 +1,26 @@
 export const DEFAULT_MAX_CHARS = 8000;
 export const MAX_ALLOWED_CHARS = 32000;
 export const HARD_MAX_BYTES = 65536;
+export const MIN_MAX_CHARS = 200;
 
 export function clampMaxChars(requested?: number, fallback = DEFAULT_MAX_CHARS): number {
   if (typeof requested !== 'number' || !Number.isFinite(requested) || requested <= 0) {
     return fallback;
   }
-  return Math.min(Math.max(Math.floor(requested), 200), MAX_ALLOWED_CHARS);
+  return Math.min(Math.max(Math.floor(requested), MIN_MAX_CHARS), MAX_ALLOWED_CHARS);
 }
+
+// Room for ` [... N chars ...] ` between the kept ends.
+const CLIP_MARKER_RESERVE_CHARS = 40;
 
 /**
  * Shorten one log line by dropping its middle, so a single huge line cannot crowd later lines out of a budget.
  */
 export function clipLongLine(line: string, maxLineChars: number): string {
   if (line.length <= maxLineChars) return line;
-  const keep = Math.floor((maxLineChars - 40) / 2);
+  const keep = Math.floor((maxLineChars - CLIP_MARKER_RESERVE_CHARS) / 2);
+  // No room for the marker and both ends: keep the start, still within the limit.
+  if (keep < 1) return line.slice(0, Math.max(0, maxLineChars));
   return `${line.slice(0, keep)} [... ${line.length - 2 * keep} chars ...] ${line.slice(-keep)}`;
 }
 

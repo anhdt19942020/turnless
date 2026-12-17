@@ -225,6 +225,8 @@ describe('batch_search git queries', () => {
       'ls-files --exclude-f ../outside.txt -o',
       'ls-files -X ../outside.txt -o',
       'ls-files -oX../outside.txt',
+      'ls-files --exclude-per-directory=../outside.txt -o',
+      'ls-files --exclude-per ../outside.txt -o',
       'grep --file=../outside.txt',
     ];
     for (const pattern of blocked) {
@@ -263,6 +265,18 @@ describe('batch_search git queries', () => {
       assert.match(textOf(res), /filter/i);
     } finally {
       fs.writeFileSync(configPath, original);
+    }
+  });
+
+  it('refuses the query when git cannot start to read the filter-driver config', async () => {
+    const savedPath = process.env.PATH;
+    process.env.PATH = path.join(tmpRoot, 'no-such-bin');
+    try {
+      const res = await mods.search.batchSearchTool.handler({ queries: [{ type: 'git', pattern: 'status --short' }] }, workspaceDir);
+      assert.equal(res.isError, true, textOf(res));
+      assert.match(textOf(res), /filter-driver config/, textOf(res));
+    } finally {
+      process.env.PATH = savedPath;
     }
   });
 
@@ -389,14 +403,16 @@ describe('batch_edit status header', () => {
     assert.equal(argsRes.exitCode, 1);
   });
 
-  it('keeps a rejected response within the default budget', async () => {
+  it('keeps a rejected response within the caller maxChars', async () => {
+    const longName = `src/${'n'.repeat(400)}.ts`;
     const res = await mods.edit.applyEditsTool.handler(
-      { edits: [{ path: 'src/small.ts', hunks: [{ target: 'z'.repeat(20000), replacement: 'y' }] }] },
+      { edits: [{ path: longName, hunks: [{ target: 'x', replacement: 'y' }] }], maxChars: 200 },
       workspaceDir,
     );
+    const out = textOf(res);
     assert.equal(res.isError, true);
-    assert.ok(textOf(res).length <= 8000, `got ${textOf(res).length}`);
-    assert.match(textOf(res).split('\n')[0], /^Status: write=none/);
+    assert.ok(out.length <= 200, `got ${out.length}`);
+    assert.match(out.split('\n')[0], /^Status: write=none/);
   });
 
   it('describes rollback scope instead of a generic "rollback on failure"', () => {
@@ -416,10 +432,32 @@ describe('output budget includes the footer', () => {
   });
 
   it('batch_check full mode keeps each failing command\'s last line', async () => {
-    const res = await mods.check.runChecksTool.handler({ commands: ['node big-log.js'], outputMode: 'full' }, workspaceDir);
+    const commands = ['node big-log.js', 'node big-log.js', 'node big-log.js', 'node big-log.js'];
+    const res = await mods.check.runChecksTool.handler({ commands, outputMode: 'full', maxChars: 2000 }, workspaceDir);
     const out = textOf(res);
-    assert.ok(out.length <= 8000, `got ${out.length}`);
-    assert.ok(out.includes(TAIL_ERROR_LINE), `tail error line missing: ${out.slice(-300)}`);
+    assert.ok(out.length <= 2000, `got ${out.length}`);
+    assert.equal(out.split(TAIL_ERROR_LINE).length - 1, commands.length, `a command lost its tail: ${out}`);
+  });
+
+  it('clipping stays within the limit even when the limit is tiny', () => {
+    for (const max of [0, 5, 12, 39, 41, 100]) {
+      assert.ok(mods.budget.clipLongLine('z'.repeat(500), max).length <= max, `clipLongLine max=${max}`);
+      const report = `${'t'.repeat(100)}\n${'l'.repeat(100)}`;
+      assert.ok(mods.budget.clipKeepingTitleAndTail(report, max).length <= max, `clipKeepingTitleAndTail max=${max}`);
+    }
+  });
+
+  it('whole-file reads with long paths all keep a read-next spec within the budget', async () => {
+    const names = [1, 2, 3].map((n) => `src/${String(n).repeat(90)}.txt`);
+    for (const name of names) fs.writeFileSync(path.join(workspaceDir, name), `${'w'.repeat(3000)}\nend\n`);
+    try {
+      const res = await mods.read.readRangesTool.handler({ files: names.map((p) => ({ path: p })), maxChars: 600 }, workspaceDir);
+      const out = textOf(res);
+      assert.ok(out.length <= 600, `got ${out.length}`);
+      for (const name of names) assert.ok(out.includes(`${name}:`), `no read-next spec for ${name}: ${out}`);
+    } finally {
+      for (const name of names) fs.rmSync(path.join(workspaceDir, name), { force: true });
+    }
   });
 
   it('a whole-file read on the smallest budget still names the range to read', async () => {
