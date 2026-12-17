@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from 'node:child_process';
+import { ChildProcess, spawn } from 'node:child_process';
 
 export interface ExecResult {
   exitCode: number | null;
@@ -74,9 +74,10 @@ class BoundedOutput {
   }
 
   text(): string {
+    // Decode uncut output in one piece: a multi-byte character can straddle the head/tail boundary.
+    if (!this.isTruncated || !this.keepsTail) return Buffer.concat([...this.head, ...this.tail]).toString('utf8');
     const headText = Buffer.concat(this.head).toString('utf8');
     const tailText = Buffer.concat(this.tail).toString('utf8');
-    if (!this.isTruncated || !this.keepsTail) return headText + tailText;
     const omitted = this.totalBytes - this.headBytes - this.tailBytes;
     return `${headText}\n[... ${omitted} bytes omitted ...]\n${tailText}`;
   }
@@ -186,18 +187,40 @@ function collectChildResult(
 }
 
 /**
+ * spawn() throws synchronously on some invalid input (a NUL byte in the command, a bad option). Report that as
+ * a failed run like an async spawn error, so callers that already wrote files still report what they did.
+ */
+function spawnOrFailure(start: () => ChildProcess): ChildProcess | ExecResult {
+  try {
+    return start();
+  } catch (err) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `failed to start: ${err instanceof Error ? err.message : String(err)}`,
+      stdoutTotalBytes: 0,
+      stderrTotalBytes: 0,
+      truncated: false,
+      durationMs: 0,
+      timedOut: false,
+    };
+  }
+}
+
+/**
  * Execute a shell command with strict timeout, process-tree cleanup, and bounded output. Command logs put
  * failures last, so over the cap the head and tail are kept and the middle is replaced by a marker.
  */
 export function execCommand(command: string, opts: ExecOptions): Promise<ExecResult> {
   const isWin = process.platform === 'win32';
-  const child = spawn(command, {
+  const child = spawnOrFailure(() => spawn(command, {
     cwd: opts.cwd,
     shell: opts.shell ?? true,
     detached: !isWin,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  }));
+  if (!(child instanceof ChildProcess)) return Promise.resolve(child);
   return collectChildResult(child, opts.timeoutMs ?? 60000, opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES, true);
 }
 
@@ -210,12 +233,13 @@ export function execArgs(
   args: string[],
   opts: { cwd: string; timeoutMs?: number; maxOutputBytes?: number; env?: Readonly<Record<string, string>> },
 ): Promise<ExecResult> {
-  const child = spawn(cmd, args, {
+  const child = spawnOrFailure(() => spawn(cmd, args, {
     cwd: opts.cwd,
     env: opts.env ? { ...process.env, ...opts.env } : process.env,
     shell: false,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  }));
+  if (!(child instanceof ChildProcess)) return Promise.resolve(child);
   return collectChildResult(child, opts.timeoutMs ?? 15000, opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES, false);
 }

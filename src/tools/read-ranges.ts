@@ -364,6 +364,10 @@ function formatWholeFileBlock(relPath: string, lines: string[], budgetChars: num
     `[file continues: lines ${next}-${totalLines} not shown; read next with specs: ["${relPath}:${next}-${totalLines}"]]`;
   const headerFor = (shown: number): string => `=== ${relPath}:1-${shown} (head of ${totalLines} lines) ===`;
   const fixedChars = headerFor(totalLines).length + hintFor(totalLines).length + 2;
+  // Too little room for even a clipped first line: a pointer alone, so the final cut cannot drop the hint.
+  if (budgetChars < fixedChars + MIN_CLIPPED_LINE_CHARS) {
+    return `[${relPath}: ${totalLines} lines not shown (output budget used); read with specs: ["${relPath}:1-${totalLines}"]]`;
+  }
   let shown = 0;
   let bodyChars = 0;
   while (shown < totalLines && fixedChars + bodyChars + numbered[shown]!.length + 1 <= budgetChars) {

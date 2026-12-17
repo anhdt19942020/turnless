@@ -1,4 +1,4 @@
-import { capOutput, clipLongLine } from '../core/budget.js';
+import { capOutput, clampMaxChars, clipKeepingTitleAndTail, clipLongLine } from '../core/budget.js';
 import { describeTruncation, execCommand, type ExecResult } from '../core/process.js';
 import { checkCommandSafety, resolveRootCwd, resolveSafePath } from '../core/safety.js';
 import type { McpToolDefinition, ToolCallResult, ToolHandlerContext } from '../mcp/server.js';
@@ -81,6 +81,14 @@ function formatFullEntry(name: string, res: ExecResult): string {
     lines.push(`stderr:\n${res.stderr.trimEnd()}`);
   }
   return lines.join('\n');
+}
+
+/** Share the budget across full entries, cutting each from its middle so every command's last lines survive. */
+function fitFullEntries(entries: readonly string[], budgetChars: number): readonly string[] {
+  const separators = entries.length - 1;
+  if (entries.join('\n').length <= budgetChars) return entries;
+  const share = Math.max(0, Math.floor((budgetChars - separators) / entries.length));
+  return entries.map((entry) => clipKeepingTitleAndTail(entry, share));
 }
 
 export const runChecksTool: McpToolDefinition = {
@@ -256,7 +264,11 @@ export const runChecksTool: McpToolDefinition = {
     }
 
     const failedCount = tasks.length - passedCount;
-    const summary = `Checks: ${passedCount}/${tasks.length} passed (${failedCount} failed, ${wallMs}ms wall)\n${formatted.join('\n')}`;
+    const header = `Checks: ${passedCount}/${tasks.length} passed (${failedCount} failed, ${wallMs}ms wall)`;
+    const entries = outputMode === 'full'
+      ? fitFullEntries(formatted, clampMaxChars(maxChars) - header.length - 1)
+      : formatted;
+    const summary = `${header}\n${entries.join('\n')}`;
     const capped = capOutput(summary, maxChars);
 
     return {

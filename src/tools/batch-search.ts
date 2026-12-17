@@ -594,9 +594,22 @@ const SAFE_GIT_ENV = { GIT_NO_LAZY_FETCH: '1' };
 
 const FILTER_DRIVER_KEYS = ['clean', 'smudge', 'process'];
 
-/** `-c` overrides that blank every filter driver configured in any scope (driver names are config-defined). */
-async function disabledFilterDriverConfig(gitCwd: string): Promise<string[]> {
+// `git config --get-regexp` exits 1 when no key matches.
+const CONFIG_NO_MATCH_EXIT_CODE = 1;
+
+/**
+ * `-c` overrides that blank every filter driver configured in any scope (driver names are config-defined).
+ * Fails closed: a partial list would leave some drivers enabled, so an unreadable config refuses the query.
+ */
+async function disabledFilterDriverConfig(gitCwd: string): Promise<{ ok: true; overrides: string[] } | { ok: false; error: string }> {
   const res = await execArgs('git', ['config', '--get-regexp', '^filter\\.'], { cwd: gitCwd, timeoutMs: 5000, env: SAFE_GIT_ENV });
+  if (res.timedOut || res.truncated) {
+    return { ok: false, error: 'Refusing git query: could not read the repo filter-driver config in full' };
+  }
+  if (res.exitCode === CONFIG_NO_MATCH_EXIT_CODE) return { ok: true, overrides: [] };
+  if (res.exitCode !== 0) {
+    return { ok: false, error: `Refusing git query: reading the repo filter-driver config failed: ${res.stderr.trim() || `exit ${res.exitCode}`}` };
+  }
   const names = new Set(
     res.stdout
       .split(/\r?\n/)
@@ -604,10 +617,11 @@ async function disabledFilterDriverConfig(gitCwd: string): Promise<string[]> {
       .filter((key) => key.startsWith('filter.') && key.lastIndexOf('.') > 'filter.'.length)
       .map((key) => key.slice('filter.'.length, key.lastIndexOf('.'))),
   );
-  return [...names].flatMap((name) => [
+  const overrides = [...names].flatMap((name) => [
     ...FILTER_DRIVER_KEYS.flatMap((key) => ['-c', `filter.${name}.${key}=`]),
     '-c', `filter.${name}.required=false`,
   ]);
+  return { ok: true, overrides };
 }
 
 function withRepoConfigProgramsDisabled(args: readonly string[], filterOverrides: readonly string[]): string[] {
@@ -639,8 +653,9 @@ async function runGitSearch(
   const timeoutMs = query.timeoutSec === undefined
     ? DEFAULT_GIT_TIMEOUT_MS
     : Math.min(Math.max(Math.round(query.timeoutSec * 1000), MIN_GIT_TIMEOUT_MS), MAX_GIT_TIMEOUT_MS);
-  const filterOverrides = await disabledFilterDriverConfig(gitCwd);
-  const res = await execArgs('git', withRepoConfigProgramsDisabled(validation.args, filterOverrides), {
+  const filterConfig = await disabledFilterDriverConfig(gitCwd);
+  if (!filterConfig.ok) return filterConfig;
+  const res = await execArgs('git', withRepoConfigProgramsDisabled(validation.args, filterConfig.overrides), {
     cwd: gitCwd,
     timeoutMs,
     env: SAFE_GIT_ENV,

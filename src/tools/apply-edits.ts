@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { capOutput, clampMaxChars, clipLongLine } from '../core/budget.js';
+import { capOutput, clampMaxChars, clipKeepingTitleAndTail, clipLongLine, HARD_MAX_BYTES } from '../core/budget.js';
 import { detectLineEnding, isBinaryBuffer, normalizeLineEndings, writeFileAtomic } from '../core/fs-utils.js';
 import { describeTruncation, execCommand, type ExecResult } from '../core/process.js';
 import { checkCommandSafety, resolveRootCwd, resolveSafePath } from '../core/safety.js';
@@ -50,8 +50,9 @@ const DEFAULT_VERIFY_TIMEOUT_SEC = 60;
 const NOTHING_WRITTEN_STATUS = 'Status: write=none (rejected before writing); verify=not run; rollback=none';
 
 function errorResult(message: string, statusLine = NOTHING_WRITTEN_STATUS): ToolCallResult {
+  // Messages can echo paths and rollback errors; the status line leads, so a cut never removes it.
   return {
-    content: [{ type: 'text', text: `${statusLine}\n${message}` }],
+    content: [{ type: 'text', text: capOutput(`${statusLine}\n${message}`).text }],
     isError: true,
   };
 }
@@ -423,25 +424,16 @@ function rollbackWrites(written: PlannedWrite[]): string[] {
  */
 function composeEditReport(statusLine: string, diffs: string, verifySection: string, maxChars: number | undefined): string {
   const budget = clampMaxChars(maxChars);
-  const verifyText = clipVerifyToBudget(verifySection, Math.floor(budget / 2));
+  const verifyText = clipKeepingTitleAndTail(verifySection, Math.floor(budget / 2));
   const fixed = statusLine.length + (verifyText ? verifyText.length + 2 : 0) + 1;
   const diffBudget = budget - fixed;
   if (diffBudget < MIN_DIFF_BUDGET_CHARS) {
     return capOutput([statusLine, verifyText].filter(Boolean).join('\n\n'), budget).text;
   }
-  const diffText = capOutput(diffs, diffBudget).text;
+  // Multi-byte text can fit the character budget yet not the byte cap; the diff gives up the difference.
+  const fixedBytes = Buffer.byteLength(statusLine, 'utf8') + Buffer.byteLength(verifyText, 'utf8') + 3;
+  const diffText = capOutput(diffs, diffBudget, HARD_MAX_BYTES - fixedBytes).text;
   return [`${statusLine}\n${diffText}`, verifyText].filter(Boolean).join('\n\n');
-}
-
-/** Keep the verify title and as much of the log's end as fits: the failing line is usually last. */
-function clipVerifyToBudget(verifySection: string, maxVerifyChars: number): string {
-  if (verifySection.length <= maxVerifyChars) return verifySection;
-  const newline = verifySection.indexOf('\n');
-  const title = newline === -1 ? verifySection : verifySection.slice(0, newline);
-  const log = newline === -1 ? '' : verifySection.slice(newline + 1);
-  const shownTitle = clipLongLine(title, Math.floor(maxVerifyChars / 2));
-  const logRoom = Math.max(0, maxVerifyChars - shownTitle.length - 1);
-  return logRoom === 0 ? shownTitle : `${shownTitle}\n${log.slice(-logRoom)}`;
 }
 
 function formatStatusLine(write: string, verify: string, rollback: string): string {

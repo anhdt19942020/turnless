@@ -355,30 +355,53 @@ const DANGEROUS_LONG_GIT_FLAGS = [...DISALLOWED_GIT_FLAGS].filter((f) => f.start
 // Real options that happen to be a prefix of a dangerous one; git matches them exactly, not as abbreviations.
 const EXACT_SAFE_LONG_GIT_FLAGS = new Set(['--text']);
 
+// `--x`: git resolves even a one-letter prefix when it is unique among the command's options.
+const MIN_ABBREVIATED_LONG_FLAG_LENGTH = 3;
+
+/** True when git could read `longName` as an abbreviation of one of `flags`. */
+function abbreviatesAny(longName: string, flags: readonly string[], exactSafe: ReadonlySet<string>): boolean {
+  if (!longName.startsWith('--') || longName.length < MIN_ABBREVIATED_LONG_FLAG_LENGTH || exactSafe.has(longName)) return false;
+  return flags.some((flag) => flag.startsWith(longName));
+}
+
 function isAbbreviatedDangerousLongFlag(token: string): boolean {
-  if (!token.startsWith('--') || token.length < 4 || EXACT_SAFE_LONG_GIT_FLAGS.has(token)) return false;
-  return DANGEROUS_LONG_GIT_FLAGS.some((flag) => flag.startsWith(token));
+  return abbreviatesAny(token, DANGEROUS_LONG_GIT_FLAGS, EXACT_SAFE_LONG_GIT_FLAGS);
 }
 
 interface RefusedFlags {
   short: readonly string[];
   long: readonly string[];
+  // Real options of this subcommand that are a prefix of a refused one; git matches them exactly.
+  exactSafe?: ReadonlySet<string>;
   reason: string;
 }
+
+const NO_EXACT_SAFE: ReadonlySet<string> = new Set();
 
 // Per-subcommand flags that read outside the workspace, write .git/index, or print diffs through repo drivers.
 const SUBCOMMAND_REFUSED_FLAGS: Readonly<Record<string, RefusedFlags>> = {
   status: { short: ['-v'], long: ['--verbose'], reason: 'prints a diff; use diff instead' },
   describe: { short: [], long: ['--dirty', '--broken'], reason: 'rewrites the index' },
-  blame: { short: ['-S'], long: ['--contents', '--ignore-revs-file'], reason: 'reads a file outside the repository' },
+  blame: {
+    short: ['-S'],
+    long: ['--contents', '--ignore-revs-file'],
+    exactSafe: new Set(['--ignore-rev']),
+    reason: 'reads a file outside the repository',
+  },
+  'ls-files': {
+    short: ['-X'],
+    long: ['--exclude-from'],
+    exactSafe: new Set(['--exclude']),
+    reason: 'reads a file outside the repository',
+  },
+  grep: { short: [], long: ['--file'], reason: 'reads a file outside the repository' },
 };
 
 /** Match a refused flag in any form git accepts: bundled short letters or an unambiguous long prefix. */
 function matchesRefusedFlag(arg: string, refused: RefusedFlags): boolean {
   if (expandFlagTokens(arg).some((token) => refused.short.includes(token))) return true;
   const longName = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
-  if (!longName.startsWith('--') || longName.length < 4) return false;
-  return refused.long.some((flag) => flag.startsWith(longName));
+  return abbreviatesAny(longName, refused.long, refused.exactSafe ?? NO_EXACT_SAFE);
 }
 
 function expandFlagTokens(arg: string): string[] {
@@ -488,41 +511,58 @@ export function validateReadOnlyGitArgs(rawArgs: string): GitArgsValidation {
     }
   }
 
-  if (subcommand === 'tag') {
-    const rest = args.slice(1);
-    for (const arg of rest) {
-      if (!arg.startsWith('-')) continue;
-      for (const token of expandFlagTokens(arg)) {
-        if (!ALLOWED_TAG_FLAGS.has(token)) {
-          return { ok: false, error: `Disallowed git tag flag: ${token}` };
-        }
-      }
-    }
-    const positionals = rest.filter((a) => !a.startsWith('-'));
-    const hasListOrVerify = rest.some((a) => a === '-l' || a === '--list' || a === '-v' || a === '--verify');
-    if (positionals.length > 0 && !hasListOrVerify) {
-      return { ok: false, error: 'Creating or modifying git tags is not allowed; pass --list or --verify to filter tags' };
-    }
-  }
-
-  if (subcommand === 'branch') {
-    const rest = args.slice(1);
-    for (const arg of rest) {
-      if (!arg.startsWith('-')) continue;
-      for (const token of expandFlagTokens(arg)) {
-        if (!ALLOWED_BRANCH_FLAGS.has(token)) {
-          return { ok: false, error: `Disallowed git branch flag: ${token}` };
-        }
-      }
-    }
-    const positionals = rest.filter((a) => !a.startsWith('-'));
-    const hasListFlag = rest.some((a) => a === '-l' || a === '--list');
-    if (positionals.length > 0 && !hasListFlag) {
-      return { ok: false, error: 'Creating git branches is not allowed; pass --list or omit branch names' };
-    }
+  const listOnly = LIST_ONLY_SUBCOMMANDS[subcommand];
+  const listOnlyError = listOnly && validateListOnlyArgs(subcommand, args.slice(1), listOnly);
+  if (listOnlyError) {
+    return { ok: false, error: listOnlyError };
   }
 
   return { ok: true, args };
+}
+
+interface ListOnlySpec {
+  allowed: ReadonlySet<string>;
+  // Flags whose presence selects a read-only mode in which positionals are filters, not names to create.
+  readOnlyModeFlags: ReadonlySet<string>;
+  positionalError: string;
+}
+
+// Value-taking options (required value, or a commit that defaults only when nothing follows). Without `=`,
+// git consumes the next argument as the value even when it looks like a flag (`--format -l` sets the format to "-l").
+const VALUE_TAKING_LIST_FLAGS: ReadonlySet<string> = new Set([
+  '--sort', '--format', '--contains', '--no-contains', '--merged', '--no-merged', '--points-at',
+]);
+
+const LIST_ONLY_SUBCOMMANDS: Readonly<Record<string, ListOnlySpec>> = {
+  tag: {
+    allowed: ALLOWED_TAG_FLAGS,
+    readOnlyModeFlags: new Set(['-l', '--list', '-v', '--verify']),
+    positionalError: 'Creating or modifying git tags is not allowed; pass --list or --verify to filter tags',
+  },
+  branch: {
+    allowed: ALLOWED_BRANCH_FLAGS,
+    readOnlyModeFlags: new Set(['-l', '--list']),
+    positionalError: 'Creating git branches is not allowed; pass --list or omit branch names',
+  },
+};
+
+/** Walk `branch`/`tag` arguments the way git parses them, so a flag swallowed as a value cannot select list mode. */
+function validateListOnlyArgs(subcommand: string, rest: readonly string[], spec: ListOnlySpec): string | undefined {
+  let isReadOnlyMode = false;
+  let hasPositional = false;
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i]!;
+    if (!arg.startsWith('-')) {
+      hasPositional = true;
+      continue;
+    }
+    const tokens = expandFlagTokens(arg);
+    const refusedToken = tokens.find((token) => !spec.allowed.has(token));
+    if (refusedToken) return `Disallowed git ${subcommand} flag: ${refusedToken}`;
+    if (tokens.some((token) => spec.readOnlyModeFlags.has(token))) isReadOnlyMode = true;
+    if (!arg.includes('=') && VALUE_TAKING_LIST_FLAGS.has(arg)) i++;
+  }
+  return hasPositional && !isReadOnlyMode ? spec.positionalError : undefined;
 }
 
 export interface ResolveRootCwdOptions {

@@ -47,6 +47,7 @@ before(async () => {
 
   const entries = {
     budget: 'src/core/budget.ts',
+    process: 'src/core/process.ts',
     search: 'src/tools/batch-search.ts',
     read: 'src/tools/read-ranges.ts',
     outline: 'src/tools/outline.ts',
@@ -211,12 +212,57 @@ describe('batch_search git queries', () => {
       'diff --outp=out.txt',
       'remote show origin',
       'remote update',
+      // git resolves a one-letter unique prefix too.
+      'describe --b',
+      'status --v',
+      // A value-taking flag swallows the next word, so a listing flag there does not select list mode.
+      'branch --format -l new-branch',
+      'branch --sort -l new-branch',
+      'tag --format -l new-tag',
+      'tag --contains -l new-tag',
+      // Exclude/pattern files are read from any path.
+      'ls-files --exclude-from=../outside.txt -o',
+      'ls-files --exclude-f ../outside.txt -o',
+      'ls-files -X ../outside.txt -o',
+      'ls-files -oX../outside.txt',
+      'grep --file=../outside.txt',
     ];
     for (const pattern of blocked) {
       const res = await mods.search.batchSearchTool.handler({ queries: [{ type: 'git', pattern }] }, workspaceDir);
       assert.equal(res.isError, true, `expected "${pattern}" to be blocked`);
       // A git runtime error would also set isError; the query must be refused before git runs.
       assert.match(textOf(res), /Disallowed|not allowed|allowlist|Only "|must specify/, `"${pattern}" reached git: ${textOf(res)}`);
+    }
+  });
+
+  it('still allows exact options that share a prefix with a refused one', async () => {
+    const res = await mods.search.batchSearchTool.handler(
+      {
+        queries: [
+          { type: 'git', pattern: 'blame --ignore-rev HEAD src/small.ts' },
+          { type: 'git', pattern: 'ls-files --exclude=*.js -o' },
+          { type: 'git', pattern: 'branch --contains HEAD' },
+          { type: 'git', pattern: 'branch --list --format %(refname:short)' },
+        ],
+      },
+      workspaceDir,
+    );
+    const out = textOf(res);
+    assert.doesNotMatch(out, /Disallowed|not allowed/, out);
+  });
+
+  it('refuses the query when the filter-driver config cannot be read in full', async () => {
+    const configPath = path.join(workspaceDir, '.git', 'config');
+    const original = fs.readFileSync(configPath, 'utf8');
+    // More filter entries than the 128 KiB output cap holds: some drivers would stay enabled.
+    const filters = Array.from({ length: 9000 }, (_, i) => `[filter "f${i}"]\n\tclean = x\n`).join('');
+    fs.writeFileSync(configPath, original + filters);
+    try {
+      const res = await mods.search.batchSearchTool.handler({ queries: [{ type: 'git', pattern: 'status --short' }] }, workspaceDir);
+      assert.equal(res.isError, true, textOf(res));
+      assert.match(textOf(res), /filter/i);
+    } finally {
+      fs.writeFileSync(configPath, original);
     }
   });
 
@@ -334,6 +380,25 @@ describe('batch_edit status header', () => {
     fs.rmSync(path.join(workspaceDir, 'src/huge.ts'), { force: true });
   });
 
+  it('reports a command that cannot start as a failed run instead of throwing', async () => {
+    // spawn() throws synchronously here; batch_edit verify runs after the write and must still report it.
+    const res = await mods.process.execCommand('node -e 1\u0000', { cwd: workspaceDir });
+    assert.equal(res.exitCode, 1);
+    assert.match(res.stderr, /failed to start/);
+    const argsRes = await mods.process.execArgs('node\u0000', [], { cwd: workspaceDir });
+    assert.equal(argsRes.exitCode, 1);
+  });
+
+  it('keeps a rejected response within the default budget', async () => {
+    const res = await mods.edit.applyEditsTool.handler(
+      { edits: [{ path: 'src/small.ts', hunks: [{ target: 'z'.repeat(20000), replacement: 'y' }] }] },
+      workspaceDir,
+    );
+    assert.equal(res.isError, true);
+    assert.ok(textOf(res).length <= 8000, `got ${textOf(res).length}`);
+    assert.match(textOf(res).split('\n')[0], /^Status: write=none/);
+  });
+
   it('describes rollback scope instead of a generic "rollback on failure"', () => {
     const desc = mods.edit.applyEditsTool.description;
     assert.doesNotMatch(desc, /rollback on failure/i);
@@ -348,6 +413,21 @@ describe('output budget includes the footer', () => {
       assert.equal(capped.truncated, true);
       assert.ok(capped.text.length <= max, `max=${max} got ${capped.text.length}`);
     }
+  });
+
+  it('batch_check full mode keeps each failing command\'s last line', async () => {
+    const res = await mods.check.runChecksTool.handler({ commands: ['node big-log.js'], outputMode: 'full' }, workspaceDir);
+    const out = textOf(res);
+    assert.ok(out.length <= 8000, `got ${out.length}`);
+    assert.ok(out.includes(TAIL_ERROR_LINE), `tail error line missing: ${out.slice(-300)}`);
+  });
+
+  it('a whole-file read on the smallest budget still names the range to read', async () => {
+    fs.writeFileSync(path.join(workspaceDir, 'src/one-long-line.txt'), `${'y'.repeat(20000)}\nsecond\n`);
+    const res = await mods.read.readRangesTool.handler({ path: 'src/one-long-line.txt', maxChars: 200 }, workspaceDir);
+    const out = textOf(res);
+    assert.ok(out.length <= 200, `got ${out.length}`);
+    assert.match(out, /specs: \["src\/one-long-line\.txt:\d-3"\]/, out);
   });
 
   it('a tool response respects a small maxChars', async () => {

@@ -19,6 +19,20 @@ export function clipLongLine(line: string, maxLineChars: number): string {
 }
 
 /**
+ * Fit a command report into `maxChars` by keeping its title line and as much of the log's end as fits:
+ * the failing line is usually last, where a head cut would drop it.
+ */
+export function clipKeepingTitleAndTail(report: string, maxChars: number): string {
+  if (report.length <= maxChars) return report;
+  const newline = report.indexOf('\n');
+  const title = newline === -1 ? report : report.slice(0, newline);
+  const log = newline === -1 ? '' : report.slice(newline + 1);
+  const shownTitle = clipLongLine(title, Math.floor(maxChars / 2));
+  const logRoom = Math.max(0, maxChars - shownTitle.length - 1);
+  return logRoom === 0 ? shownTitle : `${shownTitle}\n${log.slice(-logRoom)}`;
+}
+
+/**
  * Enforce both character and UTF-8 byte output budgets with a deterministic footer.
  */
 export function capOutput(

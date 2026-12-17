@@ -123,7 +123,8 @@ export function buildWorkspaceSnapshot(cwd: string, opts: SnapshotOptions = {}):
     return `[turnless snapshot] Workspace path not found: ${resolvedCwd}`;
   }
 
-  // The tool tip leads and is never cut: it is the line that steers the agent toward the batch tools.
+  // The tool tip leads and is never cut: it is the line that steers the agent toward the batch tools. A
+  // maxChars below the title + tip (about 300 chars) still returns both; the tip outranks the budget.
   const lead = `[turnless workspace snapshot: ${path.basename(resolvedCwd)}]\n${TOOL_TIP}`;
   const sections: string[] = [];
   if (isLinkedGitWorktree(resolvedCwd)) {
