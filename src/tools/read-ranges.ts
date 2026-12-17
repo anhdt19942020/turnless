@@ -28,8 +28,6 @@ const MAX_SYMBOLS_PER_FILE = 30;
 const MAX_READ_FILE_BYTES = 8 * 1024 * 1024;
 const BLOCK_SEPARATOR = '\n\n';
 // Room kept after a whole-file block for later blocks' headers and the truncation footer.
-const WHOLE_FILE_RESERVE_CHARS = 200;
-const MIN_CLIPPED_LINE_CHARS = 80;
 const SPEC_RE = /^(.*):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/;
 
 function parseSpecString(spec: string): { ok: true; req: FileRangeRequest } | { ok: false; error: string } {
@@ -345,53 +343,30 @@ function formatRangeBlock(
 
   return {
     text: `=== ${relPath}:${start}-${clampedEnd}${clampedNote}${labelSuffix} ===\n${formattedLines.join('\n')}`,
-    source: { relPath, firstLine: start, endLine: clampedEnd, lastLineInText: clampedEnd },
+    source: { relPath, firstLine: start, endLine: clampedEnd },
   };
 }
 
 /**
- * Render a whole file within `budgetChars`. When it does not fit, show the leading lines that do and name the
- * exact range to read next, so a path-only read never fails and never silently drops the rest.
+ * Render a whole file. The composer fits it to the budget like any other block: it cuts at a line boundary
+ * and names the rest in the response's single read-next line, so a path-only read never fails or loops.
  */
-function formatWholeFileBlock(relPath: string, lines: string[], budgetChars: number): ReadBlock | undefined {
+function formatWholeFileBlock(relPath: string, lines: string[]): ReadBlock {
   const totalLines = lines.length;
   if (totalLines === 0) return { text: `=== ${relPath} (0 lines) ===\n[empty file]` };
-  const sourceShowing = (lastLineInText: number): BlockSource => ({ relPath, firstLine: 1, endLine: totalLines, lastLineInText });
-
   const width = String(totalLines).length;
   const numbered = lines.map((line, i) => `${String(i + 1).padStart(width, ' ')} | ${line}`);
-  const fullHeader = `=== ${relPath}:1-${totalLines} (whole file, ${totalLines} lines) ===`;
-  const fullBlock = `${fullHeader}\n${numbered.join('\n')}`;
-  if (fullBlock.length <= budgetChars) return { text: fullBlock, source: sourceShowing(totalLines) };
-
-  const hintFor = (next: number): string =>
-    `[file continues: lines ${next}-${totalLines} not shown; read next with specs: ["${relPath}:${next}-${totalLines}"]]`;
-  const headerFor = (shown: number): string => `=== ${relPath}:1-${shown} (head of ${totalLines} lines) ===`;
-  const fixedChars = headerFor(totalLines).length + hintFor(totalLines).length + 2;
-  // Too little room for even a clipped first line: the caller lists the file in one shared read-next line.
-  if (budgetChars < fixedChars + MIN_CLIPPED_LINE_CHARS) return undefined;
-  let shown = 0;
-  let bodyChars = 0;
-  while (shown < totalLines && fixedChars + bodyChars + numbered[shown]!.length + 1 <= budgetChars) {
-    bodyChars += numbered[shown]!.length + 1;
-    shown++;
-  }
-  // A first line longer than the whole budget would otherwise make the hint point back at line 1 forever.
-  if (shown === 0) {
-    const clipped = clipLongLine(numbered[0]!, Math.max(MIN_CLIPPED_LINE_CHARS, budgetChars - fixedChars));
-    return { text: [headerFor(1), clipped, ...(totalLines > 1 ? [hintFor(2)] : [])].join('\n'), source: sourceShowing(1) };
-  }
-  const body = numbered.slice(0, shown).join('\n');
-  return { text: [headerFor(shown), body, hintFor(shown + 1)].join('\n'), source: sourceShowing(shown) };
+  return {
+    text: `=== ${relPath}:1-${totalLines} (whole file, ${totalLines} lines) ===\n${numbered.join('\n')}`,
+    source: { relPath, firstLine: 1, endLine: totalLines },
+  };
 }
 
+// Every line after a block's header is a numbered file line, consecutive from firstLine to endLine.
 interface BlockSource {
   relPath: string;
   firstLine: number;
-  // Last line the request stands for; a whole-file head shows 1-K of N and still stands for N.
   endLine: number;
-  // Last numbered line in `text`, which runs consecutively from `firstLine`.
-  lastLineInText: number;
 }
 
 interface ReadBlock {
@@ -430,7 +405,8 @@ function readNextLine(pending: readonly (string | undefined)[], maxChars: number
 
 /** Shorten one line until it fits both limits; undefined when even the shortest clip does not. */
 function clipLineToBudget(line: string, maxChars: number, maxBytes: number): string | undefined {
-  for (let limit = maxChars; limit >= MIN_CLIPPED_LINE_CHARS; limit = Math.floor(limit * 0.8)) {
+  // Any room at all is used: a short clip still moves the next read past this line, where none would loop.
+  for (let limit = maxChars; limit >= 1; limit = Math.floor(limit * 0.8)) {
     const clipped = clipLongLine(line, limit);
     if (fitsBudget(clipped, maxChars, maxBytes)) return clipped;
   }
@@ -459,18 +435,17 @@ function cutBlock(block: ReadBlock, maxChars: number, maxBytes: number): { text:
     const clipped = clipLineToBudget(lines[1]!, maxChars - header.length - 1, maxBytes - keptBytes - 1);
     return clipped === undefined ? undefined : { text: `${header}\n${clipped}`, nextLine: source.firstLine + 1 };
   }
-  const numberedLinesKept = Math.min(kept - 1, source.lastLineInText - source.firstLine + 1);
-  return { text: lines.slice(0, kept).join('\n'), nextLine: source.firstLine + numberedLinesKept };
+  return { text: lines.slice(0, kept).join('\n'), nextLine: source.firstLine + kept - 1 };
 }
 
 /**
  * Join blocks within `maxChars` and the UTF-8 byte cap. Blocks that do not fit are never dropped silently: the
- * first is cut at a line boundary, and every block not shown (plus whole files that got no room) is named in a
- * closing read-next line the blocks make room for.
+ * first is cut at a line boundary, and every block not shown is named in one closing read-next line the blocks
+ * make room for.
  */
-function composeWithinBudget(blocks: readonly ReadBlock[], unreadSpecs: readonly string[], maxChars: number): string {
+function composeWithinBudget(blocks: readonly ReadBlock[], maxChars: number): string {
   const all = blocks.map((b) => b.text).join(BLOCK_SEPARATOR);
-  if (unreadSpecs.length === 0 && fitsBudget(all, maxChars, HARD_MAX_BYTES)) return all;
+  if (fitsBudget(all, maxChars, HARD_MAX_BYTES)) return all;
 
   const shown: string[] = [];
   let usedChars = 0;
@@ -492,7 +467,7 @@ function composeWithinBudget(blocks: readonly ReadBlock[], unreadSpecs: readonly
     return readNextLine(rest, room.chars, room.bytes) !== undefined;
   };
 
-  let pending: (string | undefined)[] = [...blocks.map(resumeSpec), ...unreadSpecs];
+  let pending: (string | undefined)[] = blocks.map(resumeSpec);
   for (const block of blocks) {
     const rest = pending.slice(1);
     if (fitsWithClosing(block.text, rest)) {
@@ -510,6 +485,9 @@ function composeWithinBudget(blocks: readonly ReadBlock[], unreadSpecs: readonly
       show(cut.text);
       // A clipped last line leaves nothing after it to read; listing it again would loop.
       pending = cut.nextLine > source.endLine ? rest : [`${source.relPath}:${cut.nextLine}-${source.endLine}`, ...rest];
+    } else if (shown.length === 0) {
+      // Nothing fits at this budget: handing back the same spec would loop, so count it under "raise maxChars".
+      pending = [undefined, ...rest];
     }
     break;
   }
@@ -646,8 +624,6 @@ export const readRangesTool: McpToolDefinition = {
     const maxChars = clampMaxChars(typeof args.maxChars === 'number' ? args.maxChars : undefined);
     let hasSafetyError = false;
     const blocks: ReadBlock[] = [];
-    const unreadSpecs: string[] = [];
-    const usedChars = (): number => blocks.reduce((sum, b) => sum + b.text.length + BLOCK_SEPARATOR.length, 0);
 
     for (const req of normalized.requests) {
       const safePath = resolveSafePath(targetCwd, req.path);
@@ -698,19 +674,12 @@ export const readRangesTool: McpToolDefinition = {
       }
 
       if (isWholeFileRequest(req)) {
-        const isLastRequest = req === normalized.requests[normalized.requests.length - 1];
-        const reserve = isLastRequest ? 0 : WHOLE_FILE_RESERVE_CHARS;
-        const block = formatWholeFileBlock(relPath, lines, maxChars - usedChars() - reserve);
-        if (block === undefined) {
-          unreadSpecs.push(`${relPath}:1-${lines.length}`);
-        } else {
-          blocks.push(block);
-        }
+        blocks.push(formatWholeFileBlock(relPath, lines));
       }
     }
 
     return {
-      content: [{ type: 'text', text: composeWithinBudget(blocks, unreadSpecs, maxChars) }],
+      content: [{ type: 'text', text: composeWithinBudget(blocks, maxChars) }],
       ...(hasSafetyError ? { isError: true } : {}),
     };
   },

@@ -469,6 +469,26 @@ describe('output budget includes the footer', () => {
     assert.match(out, /specs: \["src\/one-long-line\.txt:\d-3"\]/, out);
   });
 
+  it('following read-next at maxChars 200 past a 20,000-char line ends instead of looping', async () => {
+    fs.writeFileSync(path.join(workspaceDir, 'src/one-long-line.txt'), `${'y'.repeat(20000)}\nsecond\n`);
+    await followReadNext({ path: 'src/one-long-line.txt' }, 200);
+    await followReadNext({ specs: ['src/one-long-line.txt:1-3'] }, 200);
+  });
+
+  it('a partly read file plus 60 large blocks hands back at most 40 specs in total', async () => {
+    fs.writeFileSync(path.join(workspaceDir, 'src/wide.txt'), `${'w'.repeat(1500)}\n`.repeat(10));
+    const whole = Array.from({ length: 30 }, () => [1, 400]);
+    try {
+      await followReadNext(
+        { files: [{ path: 'src/wide.txt' }, { path: 'src/big.ts', ranges: whole }, { path: 'src/big.ts', ranges: whole }] },
+        3000,
+        { maxRounds: 3, mustEnd: false },
+      );
+    } finally {
+      fs.rmSync(path.join(workspaceDir, 'src/wide.txt'), { force: true });
+    }
+  });
+
   it('never drops a file it read: unshown files are listed or counted, within maxChars', async () => {
     const short = 'src/short.txt';
     const longNames = ['a', 'b'].map((c) => `src/${c.repeat(94)}.txt`);
@@ -508,8 +528,9 @@ describe('output budget includes the footer', () => {
     }
   });
 
-  // Follow the read-next specs the way an agent would; every round must fit and the chain must end.
-  async function followReadNext(firstArgs, maxChars, maxRounds = 6) {
+  // Follow the read-next specs the way an agent would, at the same budget. Every round must fit, show file content
+  // or say the budget is too small, hand back at most 40 specs, and (unless mustEnd is false) the chain must end.
+  async function followReadNext(firstArgs, maxChars, { maxRounds = 6, mustEnd = true } = {}) {
     let args = firstArgs;
     for (let round = 0; round < maxRounds; round++) {
       const res = await mods.read.readRangesTool.handler({ ...args, maxChars }, workspaceDir);
@@ -517,7 +538,9 @@ describe('output budget includes the footer', () => {
       assert.notEqual(res.isError, true, `round ${round} rejected: ${out.slice(0, 300)}`);
       assert.ok(out.length <= maxChars, `round ${round}: ${out.length} chars`);
       assert.ok(Buffer.byteLength(out, 'utf8') <= 65536, `round ${round}: ${Buffer.byteLength(out, 'utf8')} bytes`);
+      assert.match(out, /^\s*\d+ \| |raise maxChars/m, `round ${round} shows no content and no budget notice: ${out}`);
       const specs = [...out.matchAll(/read next with specs: (\[[^\]]*\])/g)].flatMap((m) => JSON.parse(m[1]));
+      assert.ok(specs.length <= 40, `round ${round} hands back ${specs.length} specs`);
       for (const spec of specs) {
         const [, start, end] = /:(\d+)-(\d+)$/.exec(spec) ?? [];
         assert.ok(Number(start) <= Number(end), `reversed range in ${spec}`);
@@ -526,6 +549,7 @@ describe('output budget includes the footer', () => {
       assert.notDeepEqual(specs, args.specs, `round ${round} points back at the same specs`);
       args = { specs };
     }
+    if (!mustEnd) return maxRounds;
     assert.fail(`read-next chain did not end within ${maxRounds} rounds`);
   }
 
@@ -559,9 +583,8 @@ describe('output budget includes the footer', () => {
     const out = textOf(res);
     assert.ok(out.length <= 3000, `got ${out.length}`);
     assert.match(out, /more block\(s\) not shown/);
-    const specs = JSON.parse(/read next with specs: (\[[^\]]*\])/.exec(out)[1]);
-    const again = await mods.read.readRangesTool.handler({ specs, maxChars: 32000 }, workspaceDir);
-    assert.notEqual(again.isError, true, textOf(again).slice(0, 300));
+    // Passed back at the same budget, the list keeps making progress.
+    await followReadNext({ specs: JSON.parse(/read next with specs: (\[[^\]]*\])/.exec(out)[1]) }, 3000, { maxRounds: 3, mustEnd: false });
   });
 
   it('a tool response respects a small maxChars', async () => {
