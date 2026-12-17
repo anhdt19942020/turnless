@@ -81,7 +81,8 @@ before(async () => {
   fs.writeFileSync(path.join(workspaceDir, 'notes.xyz'), 'some unknown format\n');
   fs.writeFileSync(
     path.join(workspaceDir, 'big-log.js'),
-    `process.stdout.write('x'.repeat(${BIG_LOG_BYTES}) + '\\n${TAIL_ERROR_LINE}\\n'); process.exit(1);\n`,
+    // exitCode, not process.exit(): on Linux pipe writes are async and exit() would cut the 200 KiB write short.
+    `process.stdout.write('x'.repeat(${BIG_LOG_BYTES}) + '\\n${TAIL_ERROR_LINE}\\n'); process.exitCode = 1;\n`,
   );
 
   git(['init', '-q']);
