@@ -95,11 +95,19 @@ const TS_METHOD_PREFIX_RE = /^(?:(?:public|private|protected|static|readonly|ove
 const TS_TYPE_PREFIX_RE = /^(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)/;
 const TS_CLASS_PREFIX_RE = /^(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)/;
 const TS_CLASS_FIELD_RE = /^(?:(?:public|private|protected|static|readonly|override|declare|accessor)\s+)*([A-Za-z_$#][A-Za-z0-9_$]*)(?:\s*[?!])?(?=\s*[:=])/;
+const TS_INLINE_FUNCTION_RE = /(?<![.\w$])function\b(?:\s*\*)?(?:\s+[A-Za-z_$][\w$]*)?\s*(?:<|\()/;
 const TS_CONTINUATION_TAIL_KEYWORDS = new Set(['else', 'catch', 'finally', 'while']);
+const NON_METHOD_HEADER_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'yield', 'await', 'else', 'do', 'typeof', 'void',
+  'delete', 'in', 'instanceof', 'of', 'new', 'async', 'if', 'while', 'for', 'switch', 'catch', 'with',
+]);
 
 interface TsJsBlockScanOptions {
   expectParenHeader?: boolean;
+  skipHeaderGenerics?: boolean;
   isArrowFunction?: boolean;
+  expectConciseBodyStart?: boolean;
+  braceBodyAllowed?: boolean;
   stopAtExpressionBoundary?: boolean;
   startCol?: number;
 }
@@ -130,13 +138,48 @@ interface SegmentDeclaration {
   isArrow: boolean;
 }
 
-function lineRequiresContinuation(maskedLine: string, nextMaskedLine: string): boolean {
+function endsWithClosingAngle(maskedLine: string, typeOnly = false): boolean {
+  const trimmed = maskedLine.trimEnd();
+  if (!trimmed.endsWith('>') || trimmed.endsWith('=>')) return false;
+  if (typeOnly) return true;
+  if (trimmed.endsWith('/>') || /<\/[A-Za-z0-9_$.:-]*>$/.test(trimmed)) return true;
+  if (/^>+$/.test(trimmed.trim())) return true;
+
+  let depth = 0;
+  for (let i = trimmed.length - 1; i >= 0; i--) {
+    const ch = trimmed[i]!;
+    if (ch === '>' && i > 0 && trimmed[i - 1] === '=') {
+      i--;
+      continue;
+    }
+    if (ch === '>') {
+      depth++;
+      continue;
+    }
+    if (ch === '<' && depth > 0) {
+      depth--;
+      if (depth === 0) {
+        const prev = i > 0 ? trimmed[i - 1]! : '';
+        const next = trimmed[i + 1] ?? '';
+        const before = trimmed.slice(0, i).trimEnd();
+        const isGeneric = /[A-Za-z0-9_$)\]]/.test(prev)
+          || /(?:[=:,<(&|]|\b(?:as|return|extends|implements|satisfies))$/.test(before);
+        const isJsxTag = /[A-Za-z_$/]/.test(next) && (i === 0 || !/[A-Za-z0-9_$)\]]/.test(prev));
+        return isGeneric || isJsxTag;
+      }
+    }
+  }
+  return false;
+}
+
+function lineRequiresContinuation(maskedLine: string, nextMaskedLine: string, typeOnly = false): boolean {
   const continuesTail =
     /(?:(?<![+-])[+\-]|[*/%&|^=<>.,:([{?]|\b(?:in|instanceof|as|satisfies))\s*$/.test(maskedLine)
-    && !/(?:\+\+|--)\s*$/.test(maskedLine);
+    && !/(?:\+\+|--)\s*$/.test(maskedLine)
+    && !endsWithClosingAngle(maskedLine, typeOnly);
   const continuesNext =
     nextMaskedLine.length > 0
-    && /^(?:(?![+-]{2})[+\-]|[*/%&|^=<>.,:?]|\b(?:in|instanceof|satisfies)\b)/.test(nextMaskedLine);
+    && /^(?:(?![+-]{2})[+\-]|[*/%&|^=<>.,:?]|\b(?:in|instanceof)\b)/.test(nextMaskedLine);
   return continuesTail || continuesNext;
 }
 
@@ -566,7 +609,7 @@ function maskTsJsLines(lines: string[]): MaskedTsJsFile {
     if ((quote === '"' || quote === "'") && !endedWithEscape) {
       quote = null;
     }
-    openTemplateAtEnd.push(quote === '`' || templateBraceStack.length > 0);
+    openTemplateAtEnd.push(quote === '`');
     return masked;
   });
 
@@ -589,6 +632,9 @@ function findTsJsBlockEnd(
   let seenParamClose = !opts.expectParenHeader;
   let inReturnType = false;
   let seenArrow = !opts.isArrowFunction;
+  let braceBodyAllowed = opts.braceBodyAllowed ?? true;
+  let awaitingArrowBodyFirstToken = !opts.isArrowFunction && Boolean(opts.expectConciseBodyStart);
+  const isTypeOnlyScan = Boolean(opts.skipHeaderGenerics && opts.braceBodyAllowed === false);
   let lastToken = '';
   let lastWord = '';
   let lastNonEmptyTrimmed = '';
@@ -607,6 +653,13 @@ function findTsJsBlockEnd(
 
       if (/\s/.test(ch)) continue;
 
+      if (awaitingArrowBodyFirstToken) {
+        awaitingArrowBodyFirstToken = false;
+        if (ch !== '{') {
+          braceBodyAllowed = false;
+        }
+      }
+
       if (angleDepth > 0) {
         if (ch === '=' && next === '>') {
           c++;
@@ -619,8 +672,7 @@ function findTsJsBlockEnd(
 
       if (
         ch === '<'
-        && opts.expectParenHeader
-        && !seenParamOpen
+        && ((opts.expectParenHeader && !seenParamOpen) || (opts.skipHeaderGenerics && !seenOpenBrace))
         && !seenOpenBrace
         && parenDepth === 0
         && bracketDepth === 0
@@ -649,6 +701,7 @@ function findTsJsBlockEnd(
           inReturnType = false;
           arrowLine = i + 1;
           arrowCol = c;
+          awaitingArrowBodyFirstToken = true;
         }
         lastToken = '=>';
         lastWord = '';
@@ -736,7 +789,7 @@ function findTsJsBlockEnd(
           lastWord = '';
           continue;
         }
-        if (!seenOpenBrace) {
+        if (braceBodyAllowed && !seenOpenBrace) {
           seenOpenBrace = true;
           inReturnType = false;
           bodyOpenLine = i + 1;
@@ -811,10 +864,10 @@ function findTsJsBlockEnd(
         }
       }
       if (trimmed.length === 0) {
-        if (opts.stopAtExpressionBoundary && /^[)\]},]/.test(nextNonEmpty) && !lineRequiresContinuation(lastNonEmptyTrimmed, '')) {
+        if (opts.stopAtExpressionBoundary && /^[)\]},]/.test(nextNonEmpty) && !lineRequiresContinuation(lastNonEmptyTrimmed, '', isTypeOnlyScan)) {
           return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
         }
-        if (lineRequiresContinuation(lastNonEmptyTrimmed, nextNonEmpty) || nextNonEmpty.startsWith('{')) {
+        if (lineRequiresContinuation(lastNonEmptyTrimmed, nextNonEmpty, isTypeOnlyScan) || (braceBodyAllowed && nextNonEmpty.startsWith('{'))) {
           continue;
         }
         return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
@@ -822,7 +875,9 @@ function findTsJsBlockEnd(
       if (opts.stopAtExpressionBoundary && /^[)\]},]/.test(nextNonEmpty)) {
         return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
       }
-      const continues = lineRequiresContinuation(trimmed, nextNonEmpty) || nextNonEmpty.startsWith('{');
+      const continues =
+        lineRequiresContinuation(trimmed, nextNonEmpty, isTypeOnlyScan)
+        || (braceBodyAllowed && nextNonEmpty.startsWith('{'));
       if (!continues && (i > startIdx || !trimmed.endsWith('{'))) {
         return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
       }
@@ -938,46 +993,170 @@ function extractDeclarationInSegment(segment: string, parentKind?: string): Segm
   return null;
 }
 
-function isTypePositionArrow(maskedLine: string, arrowCol: number): boolean {
-  let i = arrowCol - 1;
-  while (i >= 0 && /\s/.test(maskedLine[i]!)) i--;
-  if (i < 0) return false;
+function hasUnmatchedTernaryBeforeColon(beforeColon: string): boolean {
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let ternaryDepth = 0;
+  for (let k = 0; k < beforeColon.length; k++) {
+    const ch = beforeColon[k]!;
+    if (ch === '(') parenDepth++;
+    else if (ch === ')' && parenDepth > 0) parenDepth--;
+    else if (ch === '{') braceDepth++;
+    else if (ch === '}' && braceDepth > 0) braceDepth--;
+    else if (ch === '[') bracketDepth++;
+    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+    else if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      if (ch === '?') {
+        const prev = k > 0 ? beforeColon[k - 1]! : '';
+        const next = beforeColon[k + 1] ?? '';
+        const afterSpace = beforeColon.slice(k + 1).trimStart();
+        if (prev !== '?' && next !== '?' && next !== '.' && !afterSpace.startsWith(':')) {
+          ternaryDepth++;
+        }
+      } else if (ch === ':' && ternaryDepth > 0) {
+        ternaryDepth--;
+      }
+    }
+  }
+  return ternaryDepth > 0;
+}
 
-  // Locate the start of the arrow parameter list (either `(...)` or a single identifier).
-  let paramStart = i;
-  if (maskedLine[i] === ')') {
-    let depth = 0;
-    for (let j = i; j >= 0; j--) {
-      if (maskedLine[j] === ')') depth++;
-      else if (maskedLine[j] === '(') {
-        depth--;
-        if (depth === 0) {
-          paramStart = j;
+function isReturnTypeHeaderColon(before: string): boolean {
+  if (!/\)\s*:\s*$/.test(before)) return false;
+  const colonIdx = before.lastIndexOf(':');
+  const head = before.slice(0, colonIdx).trimEnd();
+  if (hasUnmatchedTernaryBeforeColon(head)) return false;
+
+  const closeParenIdx = head.length - 1;
+  if (closeParenIdx < 0 || head[closeParenIdx] !== ')') return false;
+  let depth = 0;
+  let openParenIdx = -1;
+  for (let j = closeParenIdx; j >= 0; j--) {
+    if (head[j] === ')') depth++;
+    else if (head[j] === '(') {
+      depth--;
+      if (depth === 0) {
+        openParenIdx = j;
+        break;
+      }
+    }
+  }
+  if (openParenIdx <= 0) return false;
+
+  let left = head.slice(0, openParenIdx).trimEnd();
+  if (left.endsWith('>')) {
+    let angle = 0;
+    let openAngle = -1;
+    for (let j = left.length - 1; j >= 0; j--) {
+      if (left[j] === '>' && j > 0 && left[j - 1] === '=') {
+        j--;
+        continue;
+      }
+      if (left[j] === '>') angle++;
+      else if (left[j] === '<') {
+        angle--;
+        if (angle === 0) {
+          openAngle = j;
           break;
         }
       }
     }
-  } else {
-    while (paramStart > 0 && /[A-Za-z0-9_$]/.test(maskedLine[paramStart - 1]!)) paramStart--;
+    if (openAngle >= 0) left = left.slice(0, openAngle).trimEnd();
   }
 
-  // Peel outer grouping parens around a type like `((x: string) => void) | undefined`.
+  const nameMatch = /([A-Za-z_$#][\w$]*)$/.exec(left);
+  if (!nameMatch) return false;
+  if (NON_METHOD_HEADER_KEYWORDS.has(nameMatch[1]!)) return false;
+  const beforeName = left.slice(0, left.length - nameMatch[1]!.length).trimEnd();
+  return !beforeName.endsWith('.');
+}
+
+function isTypePositionArrow(maskedLine: string, arrowCol: number): boolean {
+  let i = arrowCol - 1;
+  while (i >= 0 && /\s/.test(maskedLine[i]!)) i--;
+  // Every valid TS function/constructor type `(params) => R` has `)` immediately before `=>`.
+  if (i < 0 || maskedLine[i] !== ')') return false;
+
+  let paramStart = -1;
+  let parenMatchDepth = 0;
+  for (let j = i; j >= 0; j--) {
+    if (maskedLine[j] === ')') parenMatchDepth++;
+    else if (maskedLine[j] === '(') {
+      parenMatchDepth--;
+      if (parenMatchDepth === 0) {
+        paramStart = j;
+        break;
+      }
+    }
+  }
+  if (paramStart < 0) return false;
+
+  // Peel optional generic `<...>` and `new` directly preceding function-type parens, plus outer grouping `(`.
   let prefixEnd = paramStart;
   while (prefixEnd > 0) {
     let k = prefixEnd - 1;
     while (k >= 0 && /\s/.test(maskedLine[k]!)) k--;
-    if (k >= 0 && maskedLine[k] === '(') {
-      prefixEnd = k;
+    if (k < 0) break;
+
+    if (maskedLine[k] === '>') {
+      let angle = 0;
+      let openAngle = -1;
+      for (let j = k; j >= 0; j--) {
+        if (maskedLine[j] === '>' && j > 0 && maskedLine[j - 1] === '=') {
+          j--;
+          continue;
+        }
+        if (maskedLine[j] === '>') angle++;
+        else if (maskedLine[j] === '<') {
+          angle--;
+          if (angle === 0) {
+            openAngle = j;
+            break;
+          }
+        }
+      }
+      if (openAngle >= 0) {
+        const beforeAngle = maskedLine.slice(0, openAngle).trimEnd();
+        if (!/[A-Za-z0-9_$)\]]$/.test(beforeAngle) || /(?<![.\w$])(?:as|satisfies|type|interface|extends|new)$/.test(beforeAngle)) {
+          prefixEnd = openAngle;
+          continue;
+        }
+      }
+      break;
+    }
+
+    if (maskedLine[k] === '(') {
+      const leftOfParen = maskedLine.slice(0, k).trimEnd();
+      const canPeelGrouping =
+        !/[A-Za-z0-9_$)\]>]$/.test(leftOfParen)
+        || /(?<![.\w$])(?:as|satisfies|type|interface|extends|infer|readonly|keyof|typeof|new)$/.test(leftOfParen);
+      if (canPeelGrouping) {
+        prefixEnd = k;
+        continue;
+      }
+      break;
+    }
+
+    const leftSlice = maskedLine.slice(0, k + 1);
+    const ctorPrefix = /(?<![.\w$])(?:abstract\s+)?new$/.exec(leftSlice);
+    if (ctorPrefix) {
+      prefixEnd = k + 1 - ctorPrefix[0].length;
       continue;
     }
     break;
   }
 
   const before = maskedLine.slice(0, prefixEnd).trimEnd();
-  if (/\b(?:as|satisfies|type|interface)\s*$/.test(before)) return true;
-  if (/(?:\?|[)\]}])\s*:\s*$/.test(before)) return true;
+  if (/(?<![.\w$])(?:as|satisfies|type|interface)\s*$/.test(before)) return true;
+  if (/[A-Za-z0-9_$]\s*\?\s*:\s*$/.test(before)) return true;
+  if (isReturnTypeHeaderColon(before)) return true;
+  if (before.endsWith('=>')) {
+    const prevArrowCol = before.length - 2;
+    if (isTypePositionArrow(maskedLine, prevArrowCol)) return true;
+  }
 
-  // `ident: (...) => ...` directly inside parentheses (not inside `{ ... }`) is a TS parameter type.
+  // `param: (...) => ...` directly inside parentheses (not inside `{ ... }`) is a TS parameter type.
   if (before.endsWith(':')) {
     const stack: Array<'(' | '{'> = [];
     for (let k = 0; k < prefixEnd; k++) {
@@ -986,39 +1165,74 @@ function isTypePositionArrow(maskedLine: string, arrowCol: number): boolean {
       else if (ch === ')' && stack[stack.length - 1] === '(') stack.pop();
       else if (ch === '}' && stack[stack.length - 1] === '{') stack.pop();
     }
-    if (stack[stack.length - 1] === '(') return true;
+    if (
+      stack[stack.length - 1] === '('
+      && /(?:^|[(,])\s*(?:(?:public|private|protected|readonly)\s+)*(?:\.\.\.)?(?:[A-Za-z_$][\w$]*|\{[^}]*\}|\[[^\]]*\])\s*\??\s*:\s*$/.test(before)
+    ) {
+      return true;
+    }
   }
 
-  // Check whether `arrowCol` sits inside an unclosed generic `<...>` argument list.
+  // Check whether `prefixEnd` sits directly inside an unclosed generic `<...>` argument list.
   let angleDepth = 0;
-  let parenDepth = 0;
   let braceDepth = 0;
-  for (let k = 0; k < arrowCol; k++) {
+  let parensAfterAngle = 0;
+  for (let k = 0; k < prefixEnd; k++) {
     const ch = maskedLine[k]!;
+    const prev = k > 0 ? maskedLine[k - 1]! : '';
     const next = maskedLine[k + 1] ?? '';
     if (ch === '=' && next === '>') {
       k++;
       continue;
     }
-    if (ch === '(') parenDepth++;
-    else if (ch === ')' && parenDepth > 0) parenDepth--;
-    else if (ch === '{') braceDepth++;
-    else if (ch === '}' && braceDepth > 0) braceDepth--;
-    else if (ch === '<' && next !== '=' && next !== '<') {
-      const prevNonSpace = maskedLine.slice(0, k).trimEnd();
-      if (/[A-Za-z0-9_$)\]]$/.test(prevNonSpace)) angleDepth++;
-    } else if (ch === '>' && angleDepth > 0) {
+    if (ch === '{') {
+      braceDepth++;
+      continue;
+    }
+    if (ch === '}' && braceDepth > 0) {
+      braceDepth--;
+      continue;
+    }
+    if (angleDepth > 0) {
+      if (ch === '(') {
+        parensAfterAngle++;
+        continue;
+      }
+      if (ch === ')') {
+        if (parensAfterAngle > 0) {
+          parensAfterAngle--;
+        } else {
+          angleDepth = 0;
+        }
+        continue;
+      }
+      if (
+        ch === ';'
+        || ch === '?'
+        || (ch === '&' && next === '&')
+        || (ch === '|' && next === '|')
+        || (ch === '=' && (next === '=' || prev === '!' || prev === '<' || prev === '>'))
+      ) {
+        angleDepth = 0;
+        parensAfterAngle = 0;
+        if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) k++;
+        continue;
+      }
+    }
+    if (ch === '<' && next !== '=' && next !== '<' && k > 0 && /[A-Za-z0-9_$)\]]/.test(prev)) {
+      angleDepth++;
+    } else if (ch === '>' && angleDepth > 0 && parensAfterAngle === 0) {
       angleDepth--;
     }
   }
-  return angleDepth > 0 && braceDepth === 0;
+  return angleDepth > 0 && braceDepth === 0 && parensAfterAngle === 0;
 }
 
 function hasRuntimeCallbackInSlice(maskedLine: string, startCol: number): boolean {
   let pos = startCol;
   while (pos < maskedLine.length) {
     const arrowIdx = maskedLine.indexOf('=>', pos);
-    const fnMatch = /\bfunction(?:\s+[A-Za-z_$][\w$]*)?\s*\(/.exec(maskedLine.slice(pos));
+    const fnMatch = TS_INLINE_FUNCTION_RE.exec(maskedLine.slice(pos));
     const fnIdx = fnMatch ? pos + fnMatch.index : -1;
     if (arrowIdx === -1 && fnIdx === -1) return false;
     if (fnIdx !== -1 && (arrowIdx === -1 || fnIdx < arrowIdx)) return true;
@@ -1028,26 +1242,87 @@ function hasRuntimeCallbackInSlice(maskedLine: string, startCol: number): boolea
   return false;
 }
 
-function emitSameLineBodyAmbiguities(
+function sliceInlineBody(
   maskedLine: string,
   bodyStartCol: number,
+  bodyEndCol: number,
   isBraceBody: boolean,
-  outerName: string,
+): string {
+  if (!isBraceBody) return maskedLine.slice(bodyStartCol, bodyEndCol);
+  const openCol = bodyStartCol - 1;
+  const closeCol = findBalancedClose(maskedLine, openCol, '{', '}');
+  return closeCol > openCol
+    ? maskedLine.slice(bodyStartCol, Math.min(closeCol, bodyEndCol))
+    : maskedLine.slice(bodyStartCol, bodyEndCol);
+}
+
+function hasInlineNestedDeclaration(
+  maskedLine: string,
+  bodyStartCol: number,
+  bodyEndCol: number,
+  isBraceBody: boolean,
+  parentKind: 'class' | 'callable' = 'callable',
+): boolean {
+  const inner = sliceInlineBody(maskedLine, bodyStartCol, bodyEndCol, isBraceBody);
+  return splitTopLevelLineSegments(inner, bodyStartCol)
+    .some((segment) => extractDeclarationInSegment(segment.text, parentKind) !== null);
+}
+
+function findInlineBodyStartCol(
+  maskedLine: string,
+  segStart: number,
+  segEnd: number,
+  decl: SegmentDeclaration,
+): { col: number; isBrace: boolean } | null {
+  const singleLine: MaskedTsJsFile = {
+    codeLines: [maskedLine.slice(0, segEnd)],
+    openTemplateAtEnd: [false],
+  };
+  const block = findTsJsBlockEnd(singleLine, 0, {
+    startCol: segStart,
+    expectParenHeader: decl.kind === 'callable' && decl.hasParen,
+    skipHeaderGenerics: decl.kind === 'class',
+    isArrowFunction: decl.isArrow,
+  });
+  if (block.bodyOpenCol >= 0) return { col: block.bodyOpenCol + 1, isBrace: true };
+  if (block.arrowCol >= 0) return { col: block.arrowCol + 2, isBrace: false };
+  return null;
+}
+
+function emitInlineBodyAmbiguities(
+  maskedLine: string,
+  bodyStartCol: number,
+  bodyEndCol: number,
+  isBraceBody: boolean,
   lineNum: number,
-  depth: number,
+  innerDepth: number,
+  parentKind: 'class' | 'callable',
   entries: OutlineEntry[],
 ): void {
-  entries.push({ kind: 'ambiguous', name: outerName, startLine: lineNum, endLine: lineNum, depth });
-  const inner = isBraceBody
-    ? (() => {
-      const closeCol = findBalancedClose(maskedLine, bodyStartCol - 1, '{', '}');
-      return maskedLine.slice(bodyStartCol, closeCol > bodyStartCol - 1 ? closeCol : undefined);
-    })()
-    : maskedLine.slice(bodyStartCol);
-  for (const segment of splitTopLevelLineSegments(inner)) {
-    const nested = extractDeclarationInSegment(segment.text);
-    if (nested) {
-      entries.push({ kind: 'ambiguous', name: nested.name, startLine: lineNum, endLine: lineNum, depth: depth + 1 });
+  const inner = sliceInlineBody(maskedLine, bodyStartCol, bodyEndCol, isBraceBody);
+  for (const segment of splitTopLevelLineSegments(inner, bodyStartCol)) {
+    const nested = extractDeclarationInSegment(segment.text, parentKind);
+    if (!nested) continue;
+    entries.push({
+      kind: 'ambiguous',
+      name: nested.name,
+      startLine: lineNum,
+      endLine: lineNum,
+      depth: innerDepth,
+    });
+    const segEnd = segment.startCol + segment.text.length;
+    const nestedBody = findInlineBodyStartCol(maskedLine, segment.startCol, segEnd, nested);
+    if (nestedBody) {
+      emitInlineBodyAmbiguities(
+        maskedLine,
+        nestedBody.col,
+        segEnd,
+        nestedBody.isBrace,
+        lineNum,
+        innerDepth + 1,
+        nested.kind,
+        entries,
+      );
     }
   }
 }
@@ -1066,7 +1341,7 @@ function scanRuntimeCallbacksOnLine(
 
   while (searchCol < maskedLine.length) {
     const arrowIdx = maskedLine.indexOf('=>', searchCol);
-    const fnMatch = /\bfunction(?:\s+[A-Za-z_$][\w$]*)?\s*\(/.exec(maskedLine.slice(searchCol));
+    const fnMatch = TS_INLINE_FUNCTION_RE.exec(maskedLine.slice(searchCol));
     const fnIdx = fnMatch ? searchCol + fnMatch.index : -1;
     if (arrowIdx === -1 && fnIdx === -1) return;
 
@@ -1080,6 +1355,7 @@ function scanRuntimeCallbacksOnLine(
     const block = findTsJsBlockEnd(maskedFile, lineIdx, {
       startCol: scanStart,
       expectParenHeader: !useArrow,
+      expectConciseBodyStart: useArrow,
       stopAtExpressionBoundary: useArrow,
     });
     entries.push({ kind: 'anonymous', name: '', startLine: lineNum, endLine: block.endLine, depth });
@@ -1115,16 +1391,16 @@ function recordCallableDeclaration(
     : (block.arrowCol >= 0 ? block.arrowCol + 2 : -1);
 
   if (block.endLine === lineNum) {
-    if (bodyScanCol >= 0 && hasRuntimeCallbackInSlice(maskedFile.codeLines[lineIdx]!, bodyScanCol)) {
-      emitSameLineBodyAmbiguities(
-        maskedFile.codeLines[lineIdx]!,
-        bodyScanCol,
-        isBraceBody,
-        baseName,
-        lineNum,
-        depth,
-        entries,
-      );
+    const maskedLine = maskedFile.codeLines[lineIdx]!;
+    if (
+      bodyScanCol >= 0
+      && (
+        hasRuntimeCallbackInSlice(maskedLine, bodyScanCol)
+        || hasInlineNestedDeclaration(maskedLine, bodyScanCol, maskedLine.length, isBraceBody)
+      )
+    ) {
+      entries.push({ kind: 'ambiguous', name: baseName, startLine: lineNum, endLine: lineNum, depth });
+      emitInlineBodyAmbiguities(maskedLine, bodyScanCol, maskedLine.length, isBraceBody, lineNum, depth + 1, 'callable', entries);
       return lineIdx + 1;
     }
     entries.push({ kind, name: displayName, startLine: lineNum, endLine: block.endLine, depth });
@@ -1150,21 +1426,44 @@ function recordCallableDeclaration(
     for (let idx = 0; idx < nestedOnHeader.length; idx++) {
       const { seg, decl } = nestedOnHeader[idx]!;
       const isLast = idx === nestedOnHeader.length - 1;
-      const nestedEnd = isLast
+      const nestedBlock = isLast
         ? findTsJsBlockEnd(maskedFile, scanLineIdx, {
           startCol: seg.startCol,
           expectParenHeader: decl.kind === 'callable' && decl.hasParen,
+          skipHeaderGenerics: decl.kind === 'class',
           isArrowFunction: decl.isArrow,
-        }).endLine
-        : bodyScanLine;
+        })
+        : null;
+      const nestedEnd = nestedBlock ? nestedBlock.endLine : bodyScanLine;
       entries.push({
         kind: 'ambiguous',
         name: decl.name,
         startLine: bodyScanLine,
-        endLine: nestedEnd,
+        endLine: decl.kind === 'class' && nestedEnd > bodyScanLine ? bodyScanLine : nestedEnd,
         depth: innerDepth,
       });
-      if (isLast && nestedEnd > bodyScanLine) {
+      if (!isLast || nestedEnd === bodyScanLine) {
+        const segEnd = seg.startCol + seg.text.length;
+        const nestedBody = nestedBlock
+          ? (nestedBlock.bodyOpenCol >= 0
+            ? { col: nestedBlock.bodyOpenCol + 1, isBrace: true }
+            : nestedBlock.arrowCol >= 0
+              ? { col: nestedBlock.arrowCol + 2, isBrace: false }
+              : null)
+          : findInlineBodyStartCol(tailLine, seg.startCol, segEnd, decl);
+        if (nestedBody) {
+          emitInlineBodyAmbiguities(
+            tailLine,
+            nestedBody.col,
+            segEnd,
+            nestedBody.isBrace,
+            bodyScanLine,
+            innerDepth + 1,
+            decl.kind,
+            entries,
+          );
+        }
+      } else if (nestedBlock && nestedEnd > bodyScanLine) {
         containerEndStack.push({ endLine: nestedEnd, kind: decl.kind === 'class' ? 'class' : 'ambiguous' });
       }
     }
@@ -1183,61 +1482,94 @@ function recordCallableDeclaration(
 }
 
 /**
- * Locate the top-level assignment `=` in a TS/JS declaration suffix, skipping type
+ * Locate the top-level assignment `=` across one or more masked TS/JS lines, skipping type
  * annotations (`(...)`, `{...}`, `[...]`, `<...>`) and `=>` / comparison operators.
  */
-function findTopLevelAssignmentIndex(text: string): number {
+function findDeclarationAssignment(
+  maskedFile: MaskedTsJsFile,
+  startIdx: number,
+  startCol: number,
+): { eqLineIdx: number; eqCol: number } | null {
+  const { codeLines, openTemplateAtEnd } = maskedFile;
   let parenDepth = 0;
   let braceDepth = 0;
   let bracketDepth = 0;
   let angleDepth = 0;
-  let quote: '"' | "'" | '`' | null = null;
+  let lastNonEmptyTrimmed = '';
 
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    const prev = i > 0 ? text[i - 1]! : '';
-    const next = text[i + 1] ?? '';
+  for (let i = startIdx; i < codeLines.length; i++) {
+    const line = codeLines[i]!;
+    const initialCol = i === startIdx ? startCol : 0;
+    for (let c = initialCol; c < line.length; c++) {
+      const ch = line[c]!;
+      const prev = c > 0 ? line[c - 1]! : '';
+      const next = line[c + 1] ?? '';
 
-    if (quote) {
-      if (ch === '\\') {
-        i++;
+      if (ch === '=' && next === '>') {
+        c++;
         continue;
       }
-      if (ch === quote) quote = null;
-      continue;
+      if (ch === '(') parenDepth++;
+      else if (ch === ')' && parenDepth > 0) parenDepth--;
+      else if (ch === '{') braceDepth++;
+      else if (ch === '}' && braceDepth > 0) braceDepth--;
+      else if (ch === '[') bracketDepth++;
+      else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+      else if (ch === '<' && next !== '=' && next !== '<') angleDepth++;
+      else if (ch === '>' && angleDepth > 0) angleDepth--;
+      else if (
+        ch === '='
+        && parenDepth === 0
+        && braceDepth === 0
+        && bracketDepth === 0
+        && angleDepth === 0
+        && next !== '='
+        && prev !== '='
+        && prev !== '!'
+        && prev !== '<'
+        && prev !== '>'
+      ) {
+        return { eqLineIdx: i, eqCol: c };
+      } else if (
+        ch === ';'
+        && parenDepth === 0
+        && braceDepth === 0
+        && bracketDepth === 0
+        && angleDepth === 0
+      ) {
+        return null;
+      }
     }
 
-    if (ch === '"' || ch === "'" || ch === '`') {
-      quote = ch;
-      continue;
-    }
-    if (ch === '=' && next === '>') {
-      i++;
-      continue;
-    }
-    if (ch === '(') parenDepth++;
-    else if (ch === ')' && parenDepth > 0) parenDepth--;
-    else if (ch === '{') braceDepth++;
-    else if (ch === '}' && braceDepth > 0) braceDepth--;
-    else if (ch === '[') bracketDepth++;
-    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
-    else if (ch === '<') angleDepth++;
-    else if (ch === '>' && angleDepth > 0) angleDepth--;
-    else if (
-      ch === '='
-      && parenDepth === 0
+    const trimmed = line.trim();
+    if (trimmed.length > 0) lastNonEmptyTrimmed = trimmed;
+
+    if (
+      parenDepth === 0
       && braceDepth === 0
       && bracketDepth === 0
       && angleDepth === 0
-      && next !== '='
-      && prev !== '!'
-      && prev !== '<'
-      && prev !== '>'
+      && !openTemplateAtEnd[i]
     ) {
-      return i;
+      let nextNonEmpty = '';
+      for (let k = i + 1; k < codeLines.length; k++) {
+        const candidate = codeLines[k]!.trim();
+        if (candidate.length > 0) {
+          nextNonEmpty = candidate;
+          break;
+        }
+      }
+      const effectiveLine = trimmed.length > 0 ? trimmed : lastNonEmptyTrimmed;
+      if (!lineRequiresContinuation(effectiveLine, nextNonEmpty, true)) {
+        return null;
+      }
     }
   }
-  return -1;
+  return null;
+}
+
+function findTopLevelAssignmentIndex(text: string): number {
+  return findDeclarationAssignment({ codeLines: [text], openTemplateAtEnd: [false] }, 0, 0)?.eqCol ?? -1;
 }
 
 /**
@@ -1443,8 +1775,14 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
       if (declared.length > 1 || (closesPriorBlock && declared.length >= 1)) {
         if (closesPriorBlock) {
           for (const prev of entries) {
-            if (prev.endLine === lineNum && prev.kind !== 'anonymous' && prev.kind !== 'class') {
-              prev.kind = 'ambiguous';
+            if (prev.endLine === lineNum && prev.kind !== 'anonymous') {
+              if (prev.kind === 'class') {
+                prev.kind = 'ambiguous';
+                prev.startLine = lineNum;
+                prev.endLine = lineNum;
+              } else {
+                prev.kind = 'ambiguous';
+              }
             }
           }
           if (poppedContainer) {
@@ -1459,6 +1797,7 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
             ? findTsJsBlockEnd(maskedFile, i, {
               startCol: seg.startCol,
               expectParenHeader: decl.kind === 'callable' && decl.hasParen,
+              skipHeaderGenerics: decl.kind === 'class',
               isArrowFunction: decl.isArrow,
             })
             : null;
@@ -1470,7 +1809,28 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
             endLine: decl.kind === 'class' ? lineNum : endLine,
             depth: entryDepth,
           });
-          if (trailingBlock && endLine > lineNum) {
+          if (!isLast || endLine === lineNum) {
+            const segEnd = seg.startCol + seg.text.length;
+            const inlineBody = trailingBlock
+              ? (trailingBlock.bodyOpenCol >= 0
+                ? { col: trailingBlock.bodyOpenCol + 1, isBrace: true }
+                : trailingBlock.arrowCol >= 0
+                  ? { col: trailingBlock.arrowCol + 2, isBrace: false }
+                  : null)
+              : findInlineBodyStartCol(line, seg.startCol, segEnd, decl);
+            if (inlineBody) {
+              emitInlineBodyAmbiguities(
+                line,
+                inlineBody.col,
+                segEnd,
+                inlineBody.isBrace,
+                lineNum,
+                entryDepth + 1,
+                decl.kind,
+                entries,
+              );
+            }
+          } else if (trailingBlock && endLine > lineNum) {
             containerEndStack.push({
               endLine,
               kind: decl.kind === 'class' ? 'class' : 'ambiguous',
@@ -1504,7 +1864,7 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
 
     const classMatch = TS_CLASS_PREFIX_RE.exec(trimmed);
     if (classMatch) {
-      const block = findTsJsBlockEnd(maskedFile, i);
+      const block = findTsJsBlockEnd(maskedFile, i, { skipHeaderGenerics: true });
       entries.push({
         kind: 'class',
         name: classMatch[1]!,
@@ -1513,19 +1873,7 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
         depth,
       });
       if (block.endLine === lineNum && block.bodyOpenCol >= 0) {
-        const closeCol = findBalancedClose(line, block.bodyOpenCol, '{', '}');
-        if (closeCol > block.bodyOpenCol + 1) {
-          const innerSegments = splitTopLevelLineSegments(line.slice(block.bodyOpenCol + 1, closeCol));
-          const innerNames = innerSegments
-            .map((segment) => extractDeclarationInSegment(segment.text, 'class'))
-            .filter((decl): decl is SegmentDeclaration => decl !== null)
-            .map((decl) => decl.name);
-          if (innerNames.length >= 1) {
-            for (const name of innerNames) {
-              entries.push({ kind: 'ambiguous', name, startLine: lineNum, endLine: lineNum, depth: depth + 1 });
-            }
-          }
-        }
+        emitInlineBodyAmbiguities(line, block.bodyOpenCol + 1, line.length, true, lineNum, depth + 1, 'class', entries);
         i++;
         continue;
       }
@@ -1536,7 +1884,7 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
 
     const ifaceMatch = /^(?:export\s+(?:default\s+)?)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
     if (ifaceMatch) {
-      const block = findTsJsBlockEnd(maskedFile, i);
+      const block = findTsJsBlockEnd(maskedFile, i, { skipHeaderGenerics: true });
       if (depth === 0) {
         entries.push({
           kind: 'interface',
@@ -1552,7 +1900,7 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
 
     const typeDecl = matchDeclarationWithGenerics(codeLines, i, TS_TYPE_PREFIX_RE, 1, '=');
     if (typeDecl) {
-      const block = findTsJsBlockEnd(maskedFile, i);
+      const block = findTsJsBlockEnd(maskedFile, i, { skipHeaderGenerics: true, braceBodyAllowed: false });
       if (depth === 0) {
         entries.push({
           kind: 'type',
@@ -1584,35 +1932,43 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
 
     let anonSearchStart = 0;
     let skipAnonymous = false;
+    const lineOffset = line.indexOf(trimmed);
     const destructuredVar = /^(?:export\s+(?:default\s+)?)?(?:const|let|var)\s*[\[{]/.exec(trimmed);
     if (destructuredVar) {
-      const eqIdx = findTopLevelAssignmentIndex(trimmed);
-      if (eqIdx === -1) {
-        i = findTsJsBlockEnd(maskedFile, i).endLine;
+      const patternStartCol = lineOffset + destructuredVar[0].length - 1;
+      const assign = findDeclarationAssignment(maskedFile, i, patternStartCol);
+      if (!assign) {
+        i = findTsJsBlockEnd(maskedFile, i, { braceBodyAllowed: false, skipHeaderGenerics: true }).endLine;
         continue;
       }
-      anonSearchStart = line.indexOf(trimmed) + eqIdx + 1;
+      if (assign.eqLineIdx > i) {
+        scanRuntimeCallbacksOnLine(maskedFile, assign.eqLineIdx, assign.eqCol + 1, depth, entries, containerEndStack);
+        i = assign.eqLineIdx + 1;
+        continue;
+      }
+      anonSearchStart = assign.eqCol + 1;
     }
 
     const constMatch = /^(?:export\s+(?:default\s+)?)?(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
     if (constMatch) {
       const afterName = trimmed.slice(constMatch[0].length);
-      const eqIdx = findTopLevelAssignmentIndex(afterName);
-      if (eqIdx === -1) {
+      const afterNameCol = lineOffset + constMatch[0].length;
+      const assign = findDeclarationAssignment(maskedFile, i, afterNameCol);
+      if (!assign) {
         if (afterName.trimStart().startsWith(':')) {
-          i = findTsJsBlockEnd(maskedFile, i).endLine;
+          i = findTsJsBlockEnd(maskedFile, i, { braceBodyAllowed: false, skipHeaderGenerics: true }).endLine;
           continue;
         }
         skipAnonymous = true;
       } else {
-        const rhsTrimmed = afterName.slice(eqIdx + 1).trim();
-        const headerText = collectArrowHeaderText(codeLines, i, rhsTrimmed);
+        const rhsTrimmed = codeLines[assign.eqLineIdx]!.slice(assign.eqCol + 1).trim();
+        const headerText = collectArrowHeaderText(codeLines, assign.eqLineIdx, rhsTrimmed);
         const arrowHeader = parseArrowHeader(headerText);
         const isFnExpr = /^(?:async\s+)?function\b/.test(headerText.trimStart());
-        const startCol = Math.max(0, line.indexOf(trimmed) + constMatch[0].length + eqIdx + 1);
+        const startCol = assign.eqCol + 1;
 
         if (arrowHeader.isArrow || isFnExpr) {
-          const block = findTsJsBlockEnd(maskedFile, i, {
+          const block = findTsJsBlockEnd(maskedFile, assign.eqLineIdx, {
             expectParenHeader: arrowHeader.hasParenHeader || isFnExpr,
             isArrowFunction: arrowHeader.isArrow,
             startCol,
@@ -1632,7 +1988,7 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
         }
 
         if (depth === 0 && trimmed.startsWith('export ')) {
-          const block = findTsJsBlockEnd(maskedFile, i, { startCol });
+          const block = findTsJsBlockEnd(maskedFile, assign.eqLineIdx, { startCol, braceBodyAllowed: false });
           entries.push({
             kind: constMatch[1]!,
             name: constMatch[2]!,
@@ -1641,6 +1997,12 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
             depth,
           });
           i = block.endLine;
+          continue;
+        }
+
+        if (assign.eqLineIdx > i) {
+          scanRuntimeCallbacksOnLine(maskedFile, assign.eqLineIdx, startCol, depth, entries, containerEndStack);
+          i = assign.eqLineIdx + 1;
           continue;
         }
 
@@ -1684,15 +2046,16 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
       if (fieldMatch) {
         const fieldName = fieldMatch[1]!;
         const afterName = trimmed.slice(fieldMatch[0].length);
-        const eqIdx = findTopLevelAssignmentIndex(afterName);
-        if (eqIdx !== -1) {
-          const rhsTrimmed = afterName.slice(eqIdx + 1).trim();
-          const startCol = Math.max(0, line.indexOf(trimmed) + fieldMatch[0].length + eqIdx + 1);
-          const headerText = collectArrowHeaderText(codeLines, i, rhsTrimmed);
+        const afterNameCol = lineOffset + fieldMatch[0].length;
+        const assign = findDeclarationAssignment(maskedFile, i, afterNameCol);
+        if (assign) {
+          const rhsTrimmed = codeLines[assign.eqLineIdx]!.slice(assign.eqCol + 1).trim();
+          const startCol = assign.eqCol + 1;
+          const headerText = collectArrowHeaderText(codeLines, assign.eqLineIdx, rhsTrimmed);
           const arrowHeader = parseArrowHeader(headerText);
           const isFnExpr = /^(?:async\s+)?function\b/.test(headerText.trimStart());
           if (arrowHeader.isArrow || isFnExpr) {
-            const block = findTsJsBlockEnd(maskedFile, i, {
+            const block = findTsJsBlockEnd(maskedFile, assign.eqLineIdx, {
               expectParenHeader: arrowHeader.hasParenHeader || isFnExpr,
               isArrowFunction: arrowHeader.isArrow,
               startCol,
@@ -1710,19 +2073,19 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
             );
             continue;
           }
-          const block = findTsJsBlockEnd(maskedFile, i, { startCol });
-          if (block.endLine > lineNum) {
+          const block = findTsJsBlockEnd(maskedFile, assign.eqLineIdx, { startCol, braceBodyAllowed: false });
+          if (block.endLine > assign.eqLineIdx + 1) {
             containerEndStack.push({ endLine: block.endLine, kind: 'field' });
-            scanRuntimeCallbacksOnLine(maskedFile, i, startCol, containerEndStack.length, entries, containerEndStack);
-            i++;
+            scanRuntimeCallbacksOnLine(maskedFile, assign.eqLineIdx, startCol, containerEndStack.length, entries, containerEndStack);
+            i = assign.eqLineIdx + 1;
             continue;
           }
-          scanRuntimeCallbacksOnLine(maskedFile, i, startCol, depth, entries, containerEndStack);
-          i++;
+          scanRuntimeCallbacksOnLine(maskedFile, assign.eqLineIdx, startCol, depth, entries, containerEndStack);
+          i = assign.eqLineIdx + 1;
           continue;
         }
         if (afterName.trimStart().startsWith(':')) {
-          i = findTsJsBlockEnd(maskedFile, i).endLine;
+          i = findTsJsBlockEnd(maskedFile, i, { braceBodyAllowed: false, skipHeaderGenerics: true }).endLine;
           continue;
         }
         skipAnonymous = true;
@@ -2499,7 +2862,11 @@ export const outlineTool: McpToolDefinition = {
 
       const visibleStack: OutlineEntry[] = [];
       const formatted = visibleEntries.map((e) => {
-        while (visibleStack.length > 0 && visibleStack[visibleStack.length - 1]!.depth >= e.depth) {
+        while (
+          visibleStack.length > 0
+          && (visibleStack[visibleStack.length - 1]!.depth >= e.depth
+            || visibleStack[visibleStack.length - 1]!.endLine < e.startLine)
+        ) {
           visibleStack.pop();
         }
         const pad = '  '.repeat(visibleStack.length);

@@ -948,6 +948,187 @@ describe('batch_outline tool', () => {
     assert.match(readAmbig, /ambiguous symbol "leakFoo": shares line 70/);
     assert.match(readAmbig, /ambiguous symbol "headerDup": 2 matches/);
   });
+
+  it('handles Round 3 arrow return types, generic object constraints, multiline typed assignments, semi-less generics/JSX, and inline classes', async () => {
+    const rel = 'src/round3-regressions.ts';
+    fs.writeFileSync(path.join(workspaceDir, rel), [
+      'export function compileMatcher(regexes: RegExp[]) {',
+      '  return (relPath: string): boolean => {',
+      '    const normalized = relPath.replace(/\\\\/g, "/");',
+      '    return regexes.some((re) => re.test(normalized));',
+      '  };',
+      '}',
+      'export function runtimeCallbacks(flag: boolean, count: number, max: number, items: string[], policy: { satisfies: (fn: (x: string) => string) => void }) {',
+      '  const map = { [ACTION]: (payload: unknown) => {',
+      '    return "computedPropMarker" + String(payload);',
+      '  } };',
+      '  const fn = flag ? getDefault() : (x: string) => {',
+      '    return "ternaryTopMarker" + x;',
+      '  };',
+      '  const execRes = execute(flag ? asyncFn : (x: string) => {',
+      '    return "ternaryCallMarker" + x;',
+      '  });',
+      '  if (count < max) items.forEach((x) => {',
+      '    console.log("relationalMarker", x);',
+      '  });',
+      '  policy.satisfies((x) => {',
+      '    return "methodSatisfiesMarker" + x;',
+      '  });',
+      '  return { map, fn, execRes };',
+      '}',
+      'export class BaseRepo<T extends { id: string }> {',
+      '  findById(id: string): T | null {',
+      '    return null;',
+      '  }',
+      '}',
+      'export interface Repository<T extends { id: string }> {',
+      '  onError: (err: Error) => {',
+      '    retry: boolean;',
+      '  };',
+      '}',
+      'export type Handler<T extends { id: string }> =',
+      '  (item: T) => {',
+      '    ok: boolean;',
+      '  };',
+      'export const checkObj = (x: unknown) =>',
+      '  typeof x === "object" && x !== null',
+      '    ? { ok: true }',
+      '    : { ok: false };',
+      'export function ternaryCbHost(items: Array<{ ok: boolean }>) {',
+      '  return items.map((x) =>',
+      '    x.ok',
+      '      ? { status: "ok" }',
+      '      : { status: "ternaryObjCbMarker" }',
+      '  );',
+      '}',
+      'export type Merged =',
+      '  { a: string }',
+      '  & { b: () => { ok: boolean } };',
+      'export const typedHandler: (',
+      '  req: unknown,',
+      ') => Promise<void> = async (req) => {',
+      '  return void req;',
+      '};',
+      'export class Controller {',
+      '  handle: (',
+      '    req: unknown,',
+      '  ) => void = (req) => {',
+      '    return void req;',
+      '  };',
+      '}',
+      'export function destructHost(items: string[]) {',
+      '  const {',
+      '    first,',
+      '  } = items.map((x) => {',
+      '    return "insideDestructMapMarker" + x;',
+      '  });',
+      '  return first;',
+      '}',
+      'export class SemiService {',
+      '  items: Array<string>',
+      '  multi: Array<',
+      '    string',
+      '    | number>',
+      '  findSemi() { return this.items; }',
+      '}',
+      'export class SemiOther {',
+      '  findSemi() { return []; }',
+      '}',
+      'export type SemiItems = Array<string>',
+      'export function afterSemiType() { return 1; }',
+      'export const semiCast = (raw: unknown) => raw as Array<string>',
+      'export function afterSemiCast() { return 2; }',
+      'export const EmptyJsx = () => <div />',
+      'export function NextComponent() { return 3; }',
+      'export class Policy {',
+      '  readonly name = "default"',
+      '  satisfies(input: unknown): boolean { return Boolean(input); }',
+      '}',
+      'export function templateAsiHost() {',
+      '  return `${(() => {',
+      '    const helper = () =>',
+      '      2',
+      '    const other = 3',
+      '    return helper() + other // afterHelperMarker',
+      '  })()}`',
+      '}',
+      'class InlineA {',
+      '  dupInline() { return 1; }',
+      '} class InlineB { dupInline() { return 2; } }',
+      'function outerGeneric() { function innerGenericDup<T>(x: T) { return x; } }',
+      'function innerGenericDup() { return 2; }',
+      'class LeakClass {',
+      '  runSafe() { return 1; }',
+      '} function leakedAfterClass() { return 2; }',
+      'class Earlier {',
+      '  m() {}',
+      '}',
+      'function beforeSharedClass() {',
+      '  return 1;',
+      '} class SharedAfterEarlier {',
+      '  runShared() { return 2; }',
+      '}',
+    ].join('\n'));
+
+    const outline = textOf(await outlineTool.handler({ path: rel }, workspaceDir));
+    assert.match(outline, /class BaseRepo \[25-29\]\n  method findById\(id: string\) \[26-28\]/);
+    assert.match(outline, /interface Repository \[30-34\]/);
+    assert.match(outline, /type Handler \[35-38\]/);
+    assert.match(outline, /function checkObj \[39-42\]/);
+    assert.match(outline, /type Merged \[50-52\]/);
+    assert.match(outline, /function typedHandler \[53-57\]/);
+    assert.match(outline, /class Controller \[58-64\]\n  method handle \[59-63\]/);
+    assert.match(outline, /class SemiService \[73-79\]\n  method findSemi\(\) \[78-78\]/);
+    assert.match(outline, /type SemiItems \[83-83\]/);
+    assert.match(outline, /function afterSemiType\(\) \[84-84\]/);
+    assert.match(outline, /function semiCast \[85-85\]/);
+    assert.match(outline, /function afterSemiCast\(\) \[86-86\]/);
+    assert.match(outline, /function EmptyJsx \[87-87\]/);
+    assert.match(outline, /function NextComponent\(\) \[88-88\]/);
+    assert.match(outline, /class Policy \[89-92\]\n  method satisfies\(input: unknown\) \[91-91\]/);
+    assert.match(outline, /^class Earlier \[109-111\]\n  method m\(\) \[110-110\]\nmethod runShared\(\) \[115-115\]$/m);
+
+    const search = textOf(await batchSearchTool.handler({
+      queries: [
+        { pattern: 'relPath.replace', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'computedPropMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'ternaryTopMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'ternaryCallMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'relationalMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'methodSatisfiesMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'ternaryObjCbMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'insideDestructMapMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'afterHelperMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'return 1; }', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+      ],
+    }, workspaceDir));
+    assert.match(search, /round3-regressions\.ts:3 \[unclassified\]/);
+    assert.match(search, /round3-regressions\.ts:9 \[unclassified\]/);
+    assert.match(search, /round3-regressions\.ts:12 \[unclassified\]/);
+    assert.match(search, /round3-regressions\.ts:15 \[unclassified\]/);
+    assert.match(search, /round3-regressions\.ts:18 \[unclassified\]/);
+    assert.match(search, /round3-regressions\.ts:21 \[unclassified\]/);
+    assert.match(search, /round3-regressions\.ts:47 \[unclassified\]/);
+    assert.match(search, /round3-regressions\.ts:69 \[unclassified\]/);
+    assert.match(search, /round3-regressions\.ts:98 \[unclassified\]/);
+    assert.match(search, /round3-regressions\.ts:107-107 LeakClass\.runSafe <- 107/);
+
+    const readChecks = textOf(await readRangesTool.handler({
+      path: rel,
+      symbols: ['findSemi', 'dupInline', 'innerGenericDup', 'LeakClass', 'LeakClass.runSafe'],
+    }, workspaceDir));
+    assert.match(readChecks, /ambiguous symbol "findSemi": 2 matches/);
+    assert.match(readChecks, /ambiguous symbol "dupInline": 2 matches/);
+    assert.match(readChecks, /ambiguous symbol "innerGenericDup": 2 matches/);
+    assert.match(readChecks, /ambiguous symbol "LeakClass": shares line 108/);
+    assert.match(readChecks, /=== src\/round3-regressions\.ts:107-107 .* \(method LeakClass\.runSafe\) ===/);
+
+    // Verify the live repo regression at src/tools/batch-search.ts:203-206 stays unclassified.
+    const liveSearch = textOf(await batchSearchTool.handler({
+      queries: [{ pattern: 'relPath.replace', path: 'src/tools/batch-search.ts', outputMode: 'symbols', sortBy: 'mtime' }],
+    }, process.cwd()));
+    assert.match(liveSearch, /src\/tools\/batch-search\.ts:204 \[unclassified\]/);
+  });
   it('extracts symbols and line ranges for TS, Python, Markdown, JSON, and YAML', async () => {
     const res = await outlineTool.handler(
       {
