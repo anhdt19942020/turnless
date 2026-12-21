@@ -90,8 +90,10 @@ const RETURN_TYPE_PREFIX_KEYWORDS = new Set([
 ]);
 const MAX_ARROW_HEADER_LINES = 64;
 
-const TS_FUNCTION_HEADER_RE = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\b\s*(\*?)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(/;
-const TS_METHOD_HEADER_RE = /^(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*(\*?)\s*([A-Za-z_$#][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(/;
+const TS_FUNCTION_PREFIX_RE = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\b\s*(\*?)\s*([A-Za-z_$][A-Za-z0-9_$]*)/;
+const TS_METHOD_PREFIX_RE = /^(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*(\*?)\s*([A-Za-z_$#][A-Za-z0-9_$]*)/;
+const TS_TYPE_PREFIX_RE = /^(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)/;
+const TS_CLASS_PREFIX_RE = /^(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)/;
 const TS_CLASS_FIELD_RE = /^(?:(?:public|private|protected|static|readonly|override|declare|accessor)\s+)*([A-Za-z_$#][A-Za-z0-9_$]*)(?:\s*[?!])?(?=\s*[:=])/;
 const TS_CONTINUATION_TAIL_KEYWORDS = new Set(['else', 'catch', 'finally', 'while']);
 
@@ -108,6 +110,24 @@ interface TsJsBlockScanResult {
   bodyOpenLine: number;
   bodyOpenCol: number;
   arrowLine: number;
+  arrowCol: number;
+}
+
+interface MaskedTsJsFile {
+  codeLines: string[];
+  openTemplateAtEnd: boolean[];
+}
+
+interface LineSegment {
+  text: string;
+  startCol: number;
+}
+
+interface SegmentDeclaration {
+  name: string;
+  kind: 'class' | 'callable';
+  hasParen: boolean;
+  isArrow: boolean;
 }
 
 function lineRequiresContinuation(maskedLine: string, nextMaskedLine: string): boolean {
@@ -116,7 +136,7 @@ function lineRequiresContinuation(maskedLine: string, nextMaskedLine: string): b
     && !/(?:\+\+|--)\s*$/.test(maskedLine);
   const continuesNext =
     nextMaskedLine.length > 0
-    && /^(?:(?![+-]{2})[+\-]|[*/%&|^=<>.,:]|\?\.)/.test(nextMaskedLine);
+    && /^(?:(?![+-]{2})[+\-]|[*/%&|^=<>.,:?]|\b(?:in|instanceof|satisfies)\b)/.test(nextMaskedLine);
   return continuesTail || continuesNext;
 }
 
@@ -136,6 +156,62 @@ function findBalancedClose(text: string, openIdx: number, openCh: string, closeC
     }
   }
   return -1;
+}
+
+/**
+ * Match a TS/JS declaration prefix followed by optional nested/multiline `<...>` generics and a
+ * required delimiter (`(` for functions/methods, `=` for type aliases).
+ */
+function matchDeclarationWithGenerics(
+  codeLines: string[],
+  startIdx: number,
+  prefixRe: RegExp,
+  nameGroup: number,
+  followChar: '(' | '=',
+): { name: string; openParenOnStartLine: number } | null {
+  const firstLine = codeLines[startIdx]!;
+  const trimmed = firstLine.trim();
+  const match = prefixRe.exec(trimmed);
+  if (!match) return null;
+  const name = match[nameGroup]!;
+
+  const lineOffset = firstLine.indexOf(trimmed);
+  const afterMatchOnFirst = trimmed.slice(match[0].length);
+  const afterTrimmed = afterMatchOnFirst.trimStart();
+
+  if (!afterTrimmed.startsWith('<')) {
+    if (followChar === '(') {
+      if (!afterTrimmed.startsWith('(')) return null;
+      const openCol = lineOffset + match[0].length + afterMatchOnFirst.indexOf('(');
+      return { name, openParenOnStartLine: openCol };
+    }
+    if (!afterTrimmed.startsWith('=') || afterTrimmed.startsWith('==') || afterTrimmed.startsWith('=>')) {
+      return null;
+    }
+    return { name, openParenOnStartLine: -1 };
+  }
+
+  const limit = Math.min(codeLines.length, startIdx + MAX_ARROW_HEADER_LINES);
+  const joined = [afterMatchOnFirst, ...codeLines.slice(startIdx + 1, limit)].join('\n');
+  const angleStart = joined.indexOf('<');
+  const angleEnd = findBalancedClose(joined, angleStart, '<', '>');
+  if (angleEnd < 0) return null;
+
+  const rest = joined.slice(angleEnd + 1);
+  const restTrimmed = rest.trimStart();
+  if (followChar === '(') {
+    if (!restTrimmed.startsWith('(')) return null;
+    const parenPos = angleEnd + 1 + rest.indexOf('(');
+    const onFirstLine = parenPos < afterMatchOnFirst.length;
+    return {
+      name,
+      openParenOnStartLine: onFirstLine ? lineOffset + match[0].length + parenPos : -1,
+    };
+  }
+  if (!restTrimmed.startsWith('=') || restTrimmed.startsWith('==') || restTrimmed.startsWith('=>')) {
+    return null;
+  }
+  return { name, openParenOnStartLine: -1 };
 }
 
 function parseArrowHeader(maskedHeader: string): { isArrow: boolean; hasParenHeader: boolean } {
@@ -188,24 +264,33 @@ function parseArrowHeader(maskedHeader: string): { isArrow: boolean; hasParenHea
 }
 
 function collectArrowHeaderText(codeLines: string[], startIdx: number, rhsTrimmed: string): string {
-  if (!/^(?:async\b|[<(]|[A-Za-z_$][\w$]*\s*(?:=>|$))/.test(rhsTrimmed)) {
+  const canStartCallable = (text: string): boolean =>
+    /^(?:async\b|[<(]|function\b|[A-Za-z_$][\w$]*\s*(?:=>|$))/.test(text);
+
+  if (rhsTrimmed.length > 0 && !canStartCallable(rhsTrimmed)) {
     return rhsTrimmed;
   }
   const chunks = [rhsTrimmed];
   const limit = Math.min(codeLines.length, startIdx + MAX_ARROW_HEADER_LINES);
+  let sawFirstToken = rhsTrimmed.length > 0;
   for (let j = startIdx + 1; j < limit; j++) {
     const joined = chunks.join('\n');
-    const quick = parseArrowHeader(joined);
-    if (quick.isArrow) return joined;
+    if (sawFirstToken && parseArrowHeader(joined).isArrow) return joined;
     const nextLine = codeLines[j]!;
-    if (!nextLine.trim()) {
+    const nextTrimmed = nextLine.trim();
+    if (!nextTrimmed) {
       chunks.push('');
       continue;
     }
+    if (!sawFirstToken) {
+      sawFirstToken = true;
+      if (!canStartCallable(nextTrimmed)) return nextTrimmed;
+    }
     chunks.push(nextLine);
-    // Stop early once we have closed top-level parens and hit a line with `=>` or `;`.
     const candidate = chunks.join('\n');
-    if (parseArrowHeader(candidate).isArrow) return candidate;
+    if (parseArrowHeader(candidate).isArrow || /^(?:async\s+)?function\b/.test(candidate.trimStart())) {
+      return candidate;
+    }
   }
   return chunks.join('\n');
 }
@@ -213,9 +298,10 @@ function collectArrowHeaderText(codeLines: string[], startIdx: number, rhsTrimme
 /**
  * Single cross-line TS/JS lexical pass that masks comment, string, template-text, and regex
  * contents to spaces while preserving exact 1:1 line/column offsets, literal delimiters,
- * and `${...}` template interpolation code.
+ * and `${...}` template interpolation code (masked as ` (` .. `)` so interpolations never
+ * trip brace block tracking).
  */
-function maskTsJsLines(lines: string[]): string[] {
+function maskTsJsLines(lines: string[]): MaskedTsJsFile {
   let blockComment = false;
   let quote: '"' | "'" | '`' | null = null;
   const templateBraceStack: number[] = [];
@@ -224,8 +310,9 @@ function maskTsJsLines(lines: string[]): string[] {
   let lastWordAfterDot = false;
   let lastNonSpaceWasDot = false;
   const parenControlStack: boolean[] = [];
+  const openTemplateAtEnd: boolean[] = [];
 
-  return lines.map((line) => {
+  const codeLines = lines.map((line) => {
     let masked = '';
     let regex = false;
     let regexClass = false;
@@ -289,7 +376,7 @@ function maskTsJsLines(lines: string[]): string[] {
           continue;
         }
         if (quote === '`' && ch === '$' && next === '{') {
-          masked += '${';
+          masked += ' (';
           i++;
           templateBraceStack.push(0);
           quote = null;
@@ -338,7 +425,7 @@ function maskTsJsLines(lines: string[]): string[] {
           if (top === 0) {
             templateBraceStack.pop();
             quote = '`';
-            masked += '}';
+            masked += ')';
             continue;
           }
           templateBraceStack[templateBraceStack.length - 1] = top - 1;
@@ -479,18 +566,23 @@ function maskTsJsLines(lines: string[]): string[] {
     if ((quote === '"' || quote === "'") && !endedWithEscape) {
       quote = null;
     }
+    openTemplateAtEnd.push(quote === '`' || templateBraceStack.length > 0);
     return masked;
   });
+
+  return { codeLines, openTemplateAtEnd };
 }
 
 function findTsJsBlockEnd(
-  codeLines: string[],
+  maskedFile: MaskedTsJsFile,
   startIdx: number,
   opts: TsJsBlockScanOptions = {},
 ): TsJsBlockScanResult {
+  const { codeLines, openTemplateAtEnd } = maskedFile;
   let braceDepth = 0;
   let parenDepth = 0;
   let bracketDepth = 0;
+  let angleDepth = 0;
   let typeBraceDepth = 0;
   let seenOpenBrace = false;
   let seenParamOpen = false;
@@ -499,9 +591,11 @@ function findTsJsBlockEnd(
   let seenArrow = !opts.isArrowFunction;
   let lastToken = '';
   let lastWord = '';
+  let lastNonEmptyTrimmed = '';
   let bodyOpenLine = startIdx + 1;
   let bodyOpenCol = -1;
   let arrowLine = startIdx + 1;
+  let arrowCol = -1;
 
   for (let i = startIdx; i < codeLines.length; i++) {
     const line = codeLines[i]!;
@@ -512,6 +606,29 @@ function findTsJsBlockEnd(
       const next = line[c + 1] ?? '';
 
       if (/\s/.test(ch)) continue;
+
+      if (angleDepth > 0) {
+        if (ch === '=' && next === '>') {
+          c++;
+          continue;
+        }
+        if (ch === '<') angleDepth++;
+        else if (ch === '>') angleDepth--;
+        continue;
+      }
+
+      if (
+        ch === '<'
+        && opts.expectParenHeader
+        && !seenParamOpen
+        && !seenOpenBrace
+        && parenDepth === 0
+        && bracketDepth === 0
+        && braceDepth === 0
+      ) {
+        angleDepth = 1;
+        continue;
+      }
 
       if (typeBraceDepth > 0) {
         if (ch === '{') {
@@ -531,6 +648,7 @@ function findTsJsBlockEnd(
           seenArrow = true;
           inReturnType = false;
           arrowLine = i + 1;
+          arrowCol = c;
         }
         lastToken = '=>';
         lastWord = '';
@@ -550,7 +668,7 @@ function findTsJsBlockEnd(
       if (ch === ')') {
         if (parenDepth === 0) {
           if (opts.stopAtExpressionBoundary && !seenOpenBrace && braceDepth === 0 && bracketDepth === 0) {
-            return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine };
+            return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
           }
           lastToken = ')';
           lastWord = '';
@@ -574,7 +692,7 @@ function findTsJsBlockEnd(
       if (ch === ']') {
         if (bracketDepth === 0) {
           if (opts.stopAtExpressionBoundary && !seenOpenBrace && braceDepth === 0 && parenDepth === 0) {
-            return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine };
+            return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
           }
           lastToken = ']';
           lastWord = '';
@@ -587,7 +705,7 @@ function findTsJsBlockEnd(
       }
 
       if (ch === ',' && opts.stopAtExpressionBoundary && !seenOpenBrace && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-        return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine };
+        return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
       }
 
       if (ch === ':' && opts.expectParenHeader && seenParamClose && !seenOpenBrace && parenDepth === 0 && bracketDepth === 0) {
@@ -637,12 +755,12 @@ function findTsJsBlockEnd(
           continue;
         }
         if (braceDepth === 0 && opts.stopAtExpressionBoundary && !seenOpenBrace) {
-          return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine };
+          return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
         }
         if (braceDepth > 0) {
           braceDepth--;
           if (seenOpenBrace && braceDepth === 0) {
-            return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine };
+            return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
           }
         }
         lastToken = '}';
@@ -651,7 +769,7 @@ function findTsJsBlockEnd(
       }
 
       if (ch === ';' && !seenOpenBrace && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-        return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine };
+        return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
       }
 
       if (/[A-Za-z_$]/.test(ch)) {
@@ -667,18 +785,46 @@ function findTsJsBlockEnd(
       lastWord = '';
     }
 
-    if (!seenOpenBrace && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && typeBraceDepth === 0) {
+    const trimmed = line.trim();
+    if (trimmed.length > 0) {
+      lastNonEmptyTrimmed = trimmed;
+    }
+
+    if (
+      !seenOpenBrace
+      && braceDepth === 0
+      && parenDepth === 0
+      && bracketDepth === 0
+      && angleDepth === 0
+      && typeBraceDepth === 0
+      && !openTemplateAtEnd[i]
+    ) {
       if ((opts.expectParenHeader && !seenParamClose) || (opts.isArrowFunction && !seenArrow)) {
         continue;
       }
-      const trimmed = line.trim();
-      const nextTrimmed = codeLines[i + 1]?.trim() ?? '';
-      if (opts.stopAtExpressionBoundary && /^[)\]},]/.test(nextTrimmed)) {
-        return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine };
+      let nextNonEmpty = '';
+      for (let k = i + 1; k < codeLines.length; k++) {
+        const candidate = codeLines[k]!.trim();
+        if (candidate.length > 0) {
+          nextNonEmpty = candidate;
+          break;
+        }
       }
-      const continues = lineRequiresContinuation(trimmed, nextTrimmed) || nextTrimmed.startsWith('{');
+      if (trimmed.length === 0) {
+        if (opts.stopAtExpressionBoundary && /^[)\]},]/.test(nextNonEmpty) && !lineRequiresContinuation(lastNonEmptyTrimmed, '')) {
+          return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
+        }
+        if (lineRequiresContinuation(lastNonEmptyTrimmed, nextNonEmpty) || nextNonEmpty.startsWith('{')) {
+          continue;
+        }
+        return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
+      }
+      if (opts.stopAtExpressionBoundary && /^[)\]},]/.test(nextNonEmpty)) {
+        return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
+      }
+      const continues = lineRequiresContinuation(trimmed, nextNonEmpty) || nextNonEmpty.startsWith('{');
       if (!continues && (i > startIdx || !trimmed.endsWith('{'))) {
-        return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine };
+        return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
       }
     }
   }
@@ -689,6 +835,7 @@ function findTsJsBlockEnd(
     bodyOpenLine,
     bodyOpenCol,
     arrowLine,
+    arrowCol,
   };
 }
 
@@ -698,12 +845,20 @@ function extractBalancedParamSig(rawLine: string, maskedLine: string, openParenC
   return closeCol >= 0 ? rawLine.slice(openParenCol, closeCol + 1) : '(...)';
 }
 
-function splitTopLevelLineSegments(maskedLine: string): string[] {
-  const segments: string[] = [];
+function splitTopLevelLineSegments(maskedLine: string, baseOffset = 0): LineSegment[] {
+  const segments: LineSegment[] = [];
   let parenDepth = 0;
   let braceDepth = 0;
   let bracketDepth = 0;
   let segStart = 0;
+
+  const pushSlice = (from: number, to: number): void => {
+    const raw = maskedLine.slice(from, to);
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const lead = raw.indexOf(trimmed);
+    segments.push({ text: trimmed, startCol: baseOffset + from + lead });
+  };
 
   for (let i = 0; i < maskedLine.length; i++) {
     const ch = maskedLine[i]!;
@@ -718,25 +873,29 @@ function splitTopLevelLineSegments(maskedLine: string): string[] {
         const rest = maskedLine.slice(i + 1).trimStart();
         const nextWord = /^([A-Za-z_$][\w$]*)/.exec(rest)?.[1] ?? '';
         if (rest && !/^[;,)\]?:.]/.test(rest) && !TS_CONTINUATION_TAIL_KEYWORDS.has(nextWord)) {
-          const piece = maskedLine.slice(segStart, i + 1).trim();
-          if (piece) segments.push(piece);
+          pushSlice(segStart, i + 1);
           segStart = i + 1;
         }
       }
     } else if (ch === ';' && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
-      const piece = maskedLine.slice(segStart, i + 1).trim();
-      if (piece) segments.push(piece);
+      pushSlice(segStart, i + 1);
       segStart = i + 1;
     }
   }
-  const tail = maskedLine.slice(segStart).trim();
-  if (tail) segments.push(tail);
+  pushSlice(segStart, maskedLine.length);
   return segments;
 }
 
-function extractDeclaredNameInSegment(segment: string, parentKind?: string): string | null {
-  const fn = TS_FUNCTION_HEADER_RE.exec(segment);
-  if (fn) return fn[2]!;
+function extractDeclarationInSegment(segment: string, parentKind?: string): SegmentDeclaration | null {
+  const cls = TS_CLASS_PREFIX_RE.exec(segment);
+  if (cls) {
+    return { name: cls[1]!, kind: 'class', hasParen: false, isArrow: false };
+  }
+
+  const fn = matchDeclarationWithGenerics([segment], 0, TS_FUNCTION_PREFIX_RE, 2, '(');
+  if (fn) {
+    return { name: fn.name, kind: 'callable', hasParen: true, isArrow: false };
+  }
 
   const varMatch = /^(?:export\s+(?:default\s+)?)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(segment);
   if (varMatch) {
@@ -744,23 +903,33 @@ function extractDeclaredNameInSegment(segment: string, parentKind?: string): str
     const eqIdx = findTopLevelAssignmentIndex(afterName);
     if (eqIdx !== -1) {
       const rhs = afterName.slice(eqIdx + 1).trimStart();
-      if (parseArrowHeader(rhs).isArrow || /^(?:async\s+)?function\b/.test(rhs)) {
-        return varMatch[1]!;
+      const arrow = parseArrowHeader(rhs);
+      if (arrow.isArrow) {
+        return { name: varMatch[1]!, kind: 'callable', hasParen: arrow.hasParenHeader, isArrow: true };
+      }
+      if (/^(?:async\s+)?function\b/.test(rhs)) {
+        return { name: varMatch[1]!, kind: 'callable', hasParen: true, isArrow: false };
       }
     }
   }
 
   if (parentKind === 'class') {
-    const method = TS_METHOD_HEADER_RE.exec(segment);
-    if (method && !CONTROL_FLOW_KEYWORDS.has(method[2]!)) return method[2]!;
+    const method = matchDeclarationWithGenerics([segment], 0, TS_METHOD_PREFIX_RE, 2, '(');
+    if (method && !CONTROL_FLOW_KEYWORDS.has(method.name)) {
+      return { name: method.name, kind: 'callable', hasParen: true, isArrow: false };
+    }
     const field = TS_CLASS_FIELD_RE.exec(segment);
     if (field) {
       const afterName = segment.slice(field[0].length);
       const eqIdx = findTopLevelAssignmentIndex(afterName);
       if (eqIdx !== -1) {
         const rhs = afterName.slice(eqIdx + 1).trimStart();
-        if (parseArrowHeader(rhs).isArrow || /^(?:async\s+)?function\b/.test(rhs)) {
-          return field[1]!;
+        const arrow = parseArrowHeader(rhs);
+        if (arrow.isArrow) {
+          return { name: field[1]!, kind: 'callable', hasParen: arrow.hasParenHeader, isArrow: true };
+        }
+        if (/^(?:async\s+)?function\b/.test(rhs)) {
+          return { name: field[1]!, kind: 'callable', hasParen: true, isArrow: false };
         }
       }
     }
@@ -806,6 +975,19 @@ function isTypePositionArrow(maskedLine: string, arrowCol: number): boolean {
 
   const before = maskedLine.slice(0, prefixEnd).trimEnd();
   if (/\b(?:as|satisfies|type|interface)\s*$/.test(before)) return true;
+  if (/(?:\?|[)\]}])\s*:\s*$/.test(before)) return true;
+
+  // `ident: (...) => ...` directly inside parentheses (not inside `{ ... }`) is a TS parameter type.
+  if (before.endsWith(':')) {
+    const stack: Array<'(' | '{'> = [];
+    for (let k = 0; k < prefixEnd; k++) {
+      const ch = maskedLine[k]!;
+      if (ch === '(' || ch === '{') stack.push(ch);
+      else if (ch === ')' && stack[stack.length - 1] === '(') stack.pop();
+      else if (ch === '}' && stack[stack.length - 1] === '{') stack.pop();
+    }
+    if (stack[stack.length - 1] === '(') return true;
+  }
 
   // Check whether `arrowCol` sits inside an unclosed generic `<...>` argument list.
   let angleDepth = 0;
@@ -848,32 +1030,37 @@ function hasRuntimeCallbackInSlice(maskedLine: string, startCol: number): boolea
 
 function emitSameLineBodyAmbiguities(
   maskedLine: string,
-  bodyOpenCol: number,
+  bodyStartCol: number,
+  isBraceBody: boolean,
   outerName: string,
   lineNum: number,
   depth: number,
   entries: OutlineEntry[],
 ): void {
   entries.push({ kind: 'ambiguous', name: outerName, startLine: lineNum, endLine: lineNum, depth });
-  const closeCol = findBalancedClose(maskedLine, bodyOpenCol, '{', '}');
-  const inner = maskedLine.slice(bodyOpenCol + 1, closeCol > bodyOpenCol ? closeCol : undefined);
+  const inner = isBraceBody
+    ? (() => {
+      const closeCol = findBalancedClose(maskedLine, bodyStartCol - 1, '{', '}');
+      return maskedLine.slice(bodyStartCol, closeCol > bodyStartCol - 1 ? closeCol : undefined);
+    })()
+    : maskedLine.slice(bodyStartCol);
   for (const segment of splitTopLevelLineSegments(inner)) {
-    const nested = extractDeclaredNameInSegment(segment);
+    const nested = extractDeclarationInSegment(segment.text);
     if (nested) {
-      entries.push({ kind: 'ambiguous', name: nested, startLine: lineNum, endLine: lineNum, depth: depth + 1 });
+      entries.push({ kind: 'ambiguous', name: nested.name, startLine: lineNum, endLine: lineNum, depth: depth + 1 });
     }
   }
 }
 
 function scanRuntimeCallbacksOnLine(
-  codeLines: string[],
+  maskedFile: MaskedTsJsFile,
   lineIdx: number,
   startCol: number,
   depth: number,
   entries: OutlineEntry[],
   containerEndStack: Array<{ endLine: number; kind: string }>,
 ): void {
-  const maskedLine = codeLines[lineIdx]!;
+  const maskedLine = maskedFile.codeLines[lineIdx]!;
   const lineNum = lineIdx + 1;
   let searchCol = startCol;
 
@@ -890,7 +1077,7 @@ function scanRuntimeCallbacksOnLine(
     }
 
     const scanStart = useArrow ? arrowIdx + 2 : fnIdx;
-    const block = findTsJsBlockEnd(codeLines, lineIdx, {
+    const block = findTsJsBlockEnd(maskedFile, lineIdx, {
       startCol: scanStart,
       expectParenHeader: !useArrow,
       stopAtExpressionBoundary: useArrow,
@@ -902,6 +1089,97 @@ function scanRuntimeCallbacksOnLine(
     }
     searchCol = Math.max(scanStart + 1, block.endCol + 1);
   }
+}
+
+/**
+ * Shared recording helper for all TS/JS callable declarations (`function`, arrow/function `const`,
+ * class methods, and class arrow/function fields). Handles same-line callback ambiguity, nested
+ * declarations sharing the header line, container stack pushing, and next-line advancement.
+ */
+function recordCallableDeclaration(
+  maskedFile: MaskedTsJsFile,
+  lineIdx: number,
+  kind: 'function' | 'method',
+  baseName: string,
+  displayName: string,
+  block: TsJsBlockScanResult,
+  depth: number,
+  entries: OutlineEntry[],
+  containerEndStack: Array<{ endLine: number; kind: string }>,
+): number {
+  const lineNum = lineIdx + 1;
+  const isBraceBody = block.bodyOpenCol >= 0;
+  const bodyScanLine = isBraceBody ? block.bodyOpenLine : block.arrowLine;
+  const bodyScanCol = isBraceBody
+    ? block.bodyOpenCol + 1
+    : (block.arrowCol >= 0 ? block.arrowCol + 2 : -1);
+
+  if (block.endLine === lineNum) {
+    if (bodyScanCol >= 0 && hasRuntimeCallbackInSlice(maskedFile.codeLines[lineIdx]!, bodyScanCol)) {
+      emitSameLineBodyAmbiguities(
+        maskedFile.codeLines[lineIdx]!,
+        bodyScanCol,
+        isBraceBody,
+        baseName,
+        lineNum,
+        depth,
+        entries,
+      );
+      return lineIdx + 1;
+    }
+    entries.push({ kind, name: displayName, startLine: lineNum, endLine: block.endLine, depth });
+    return lineIdx + 1;
+  }
+
+  entries.push({ kind, name: displayName, startLine: lineNum, endLine: block.endLine, depth });
+  containerEndStack.push({ endLine: block.endLine, kind });
+
+  if (bodyScanCol < 0 || bodyScanLine > block.endLine) {
+    return block.endLine;
+  }
+
+  const scanLineIdx = bodyScanLine - 1;
+  const tailLine = maskedFile.codeLines[scanLineIdx]!;
+  const tailSlice = tailLine.slice(bodyScanCol);
+  const nestedOnHeader = splitTopLevelLineSegments(tailSlice, bodyScanCol)
+    .map((seg) => ({ seg, decl: extractDeclarationInSegment(seg.text) }))
+    .filter((item): item is { seg: LineSegment; decl: SegmentDeclaration } => item.decl !== null);
+
+  if (nestedOnHeader.length > 0) {
+    const innerDepth = containerEndStack.length;
+    for (let idx = 0; idx < nestedOnHeader.length; idx++) {
+      const { seg, decl } = nestedOnHeader[idx]!;
+      const isLast = idx === nestedOnHeader.length - 1;
+      const nestedEnd = isLast
+        ? findTsJsBlockEnd(maskedFile, scanLineIdx, {
+          startCol: seg.startCol,
+          expectParenHeader: decl.kind === 'callable' && decl.hasParen,
+          isArrowFunction: decl.isArrow,
+        }).endLine
+        : bodyScanLine;
+      entries.push({
+        kind: 'ambiguous',
+        name: decl.name,
+        startLine: bodyScanLine,
+        endLine: nestedEnd,
+        depth: innerDepth,
+      });
+      if (isLast && nestedEnd > bodyScanLine) {
+        containerEndStack.push({ endLine: nestedEnd, kind: decl.kind === 'class' ? 'class' : 'ambiguous' });
+      }
+    }
+    return bodyScanLine;
+  }
+
+  scanRuntimeCallbacksOnLine(
+    maskedFile,
+    scanLineIdx,
+    bodyScanCol,
+    containerEndStack.length,
+    entries,
+    containerEndStack,
+  );
+  return bodyScanLine;
 }
 
 /**
@@ -1127,7 +1405,8 @@ function findBraceBlockEnd(lines: string[], startIdx: number, opts: BraceScanOpt
 function parseTsJsOutline(lines: string[]): OutlineEntry[] {
   const entries: OutlineEntry[] = [];
   const containerEndStack: Array<{ endLine: number; kind: string }> = [];
-  const codeLines = maskTsJsLines(lines);
+  const maskedFile = maskTsJsLines(lines);
+  const { codeLines } = maskedFile;
 
   let i = 0;
   while (i < lines.length) {
@@ -1149,69 +1428,83 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
     const parentKind = containerEndStack[depth - 1]?.kind;
 
     // Detect multiple declarations sharing one line (or a new declaration sharing a line with a closing `}`).
-    const segments = splitTopLevelLineSegments(trimmed);
+    const segments = splitTopLevelLineSegments(line);
     if (segments.length > 1) {
-      const closesPriorBlock = segments[0]!.startsWith('}');
+      const closesPriorBlock = segments[0]!.text.startsWith('}');
       const poppedContainer = closesPriorBlock && containerEndStack[depth - 1]?.endLine === lineNum;
       const afterCloseParentKind = poppedContainer ? containerEndStack[depth - 2]?.kind : parentKind;
-      const declaredNames = segments
-        .map((segment, segIdx) => extractDeclaredNameInSegment(segment, segIdx > 0 ? afterCloseParentKind : parentKind))
-        .filter((name): name is string => name !== null);
-      if (declaredNames.length > 1 || (closesPriorBlock && declaredNames.length >= 1)) {
-        const entryDepth = poppedContainer ? Math.max(0, depth - 1) : depth;
-        for (const name of declaredNames) {
-          entries.push({ kind: 'ambiguous', name, startLine: lineNum, endLine: lineNum, depth: entryDepth });
+      const declared = segments
+        .map((seg, segIdx) => ({
+          seg,
+          decl: extractDeclarationInSegment(seg.text, segIdx > 0 ? afterCloseParentKind : parentKind),
+        }))
+        .filter((item): item is { seg: LineSegment; decl: SegmentDeclaration } => item.decl !== null);
+
+      if (declared.length > 1 || (closesPriorBlock && declared.length >= 1)) {
+        if (closesPriorBlock) {
+          for (const prev of entries) {
+            if (prev.endLine === lineNum && prev.kind !== 'anonymous' && prev.kind !== 'class') {
+              prev.kind = 'ambiguous';
+            }
+          }
+          if (poppedContainer) {
+            containerEndStack.pop();
+          }
+        }
+        const entryDepth = containerEndStack.length;
+        for (let idx = 0; idx < declared.length; idx++) {
+          const { seg, decl } = declared[idx]!;
+          const isLast = idx === declared.length - 1;
+          const trailingBlock = isLast
+            ? findTsJsBlockEnd(maskedFile, i, {
+              startCol: seg.startCol,
+              expectParenHeader: decl.kind === 'callable' && decl.hasParen,
+              isArrowFunction: decl.isArrow,
+            })
+            : null;
+          const endLine = trailingBlock ? trailingBlock.endLine : lineNum;
+          entries.push({
+            kind: 'ambiguous',
+            name: decl.name,
+            startLine: lineNum,
+            endLine: decl.kind === 'class' ? lineNum : endLine,
+            depth: entryDepth,
+          });
+          if (trailingBlock && endLine > lineNum) {
+            containerEndStack.push({
+              endLine,
+              kind: decl.kind === 'class' ? 'class' : 'ambiguous',
+            });
+          }
         }
         i++;
         continue;
       }
     }
 
-    const fnMatch = TS_FUNCTION_HEADER_RE.exec(trimmed);
-    if (fnMatch) {
-      const block = findTsJsBlockEnd(codeLines, i, { expectParenHeader: true });
-      const openParenCol = line.indexOf('(', line.indexOf(fnMatch[2]!));
-      const paramSig = extractBalancedParamSig(lines[i]!, line, openParenCol);
-      const isSameLineWithCallback =
-        block.endLine === lineNum
-        && block.bodyOpenCol >= 0
-        && hasRuntimeCallbackInSlice(line, block.bodyOpenCol + 1);
-      if (isSameLineWithCallback) {
-        emitSameLineBodyAmbiguities(line, block.bodyOpenCol, fnMatch[2]!, lineNum, depth, entries);
-        i++;
-        continue;
-      }
-      entries.push({
-        kind: 'function',
-        name: `${fnMatch[2]}${paramSig}`,
-        startLine: lineNum,
-        endLine: block.endLine,
+    const fnDecl = matchDeclarationWithGenerics(codeLines, i, TS_FUNCTION_PREFIX_RE, 2, '(');
+    if (fnDecl) {
+      const block = findTsJsBlockEnd(maskedFile, i, { expectParenHeader: true });
+      const paramSig = fnDecl.openParenOnStartLine >= 0
+        ? extractBalancedParamSig(lines[i]!, line, fnDecl.openParenOnStartLine)
+        : '(...)';
+      i = recordCallableDeclaration(
+        maskedFile,
+        i,
+        'function',
+        fnDecl.name,
+        `${fnDecl.name}${paramSig}`,
+        block,
         depth,
-      });
-      if (block.endLine > lineNum) {
-        containerEndStack.push({ endLine: block.endLine, kind: 'function' });
-        if (block.bodyOpenCol >= 0 && block.bodyOpenLine <= block.endLine) {
-          scanRuntimeCallbacksOnLine(
-            codeLines,
-            block.bodyOpenLine - 1,
-            block.bodyOpenCol + 1,
-            containerEndStack.length,
-            entries,
-            containerEndStack,
-          );
-          i = block.bodyOpenLine;
-        } else {
-          i = block.endLine;
-        }
-      } else {
-        i++;
-      }
+        entries,
+        containerEndStack,
+      );
       continue;
     }
 
-    const classMatch = /^(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
+    const classMatch = TS_CLASS_PREFIX_RE.exec(trimmed);
     if (classMatch) {
-      const block = findTsJsBlockEnd(codeLines, i);
+      const block = findTsJsBlockEnd(maskedFile, i);
       entries.push({
         kind: 'class',
         name: classMatch[1]!,
@@ -1224,9 +1517,10 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
         if (closeCol > block.bodyOpenCol + 1) {
           const innerSegments = splitTopLevelLineSegments(line.slice(block.bodyOpenCol + 1, closeCol));
           const innerNames = innerSegments
-            .map((segment) => extractDeclaredNameInSegment(segment, 'class'))
-            .filter((name): name is string => name !== null);
-          if (innerNames.length > 1) {
+            .map((segment) => extractDeclarationInSegment(segment.text, 'class'))
+            .filter((decl): decl is SegmentDeclaration => decl !== null)
+            .map((decl) => decl.name);
+          if (innerNames.length >= 1) {
             for (const name of innerNames) {
               entries.push({ kind: 'ambiguous', name, startLine: lineNum, endLine: lineNum, depth: depth + 1 });
             }
@@ -1242,7 +1536,7 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
 
     const ifaceMatch = /^(?:export\s+(?:default\s+)?)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
     if (ifaceMatch) {
-      const block = findTsJsBlockEnd(codeLines, i);
+      const block = findTsJsBlockEnd(maskedFile, i);
       if (depth === 0) {
         entries.push({
           kind: 'interface',
@@ -1256,13 +1550,13 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
       continue;
     }
 
-    const typeMatch = /^(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*=/.exec(trimmed);
-    if (typeMatch) {
-      const block = findTsJsBlockEnd(codeLines, i);
+    const typeDecl = matchDeclarationWithGenerics(codeLines, i, TS_TYPE_PREFIX_RE, 1, '=');
+    if (typeDecl) {
+      const block = findTsJsBlockEnd(maskedFile, i);
       if (depth === 0) {
         entries.push({
           kind: 'type',
-          name: typeMatch[1]!,
+          name: typeDecl.name,
           startLine: lineNum,
           endLine: block.endLine,
           depth: 0,
@@ -1275,7 +1569,7 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
     if (depth === 0) {
       const enumMatch = /^(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
       if (enumMatch) {
-        const block = findTsJsBlockEnd(codeLines, i);
+        const block = findTsJsBlockEnd(maskedFile, i);
         entries.push({
           kind: 'enum',
           name: enumMatch[1]!,
@@ -1290,73 +1584,73 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
 
     let anonSearchStart = 0;
     let skipAnonymous = false;
+    const destructuredVar = /^(?:export\s+(?:default\s+)?)?(?:const|let|var)\s*[\[{]/.exec(trimmed);
+    if (destructuredVar) {
+      const eqIdx = findTopLevelAssignmentIndex(trimmed);
+      if (eqIdx === -1) {
+        i = findTsJsBlockEnd(maskedFile, i).endLine;
+        continue;
+      }
+      anonSearchStart = line.indexOf(trimmed) + eqIdx + 1;
+    }
+
     const constMatch = /^(?:export\s+(?:default\s+)?)?(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
     if (constMatch) {
       const afterName = trimmed.slice(constMatch[0].length);
       const eqIdx = findTopLevelAssignmentIndex(afterName);
-      const rhsTrimmed = eqIdx !== -1 ? afterName.slice(eqIdx + 1).trim() : '';
-      const headerText = eqIdx !== -1 ? collectArrowHeaderText(codeLines, i, rhsTrimmed) : '';
-      const arrowHeader = eqIdx !== -1 ? parseArrowHeader(headerText) : { isArrow: false, hasParenHeader: false };
-      const isFnExpr = eqIdx !== -1 && /^(?:async\s+)?function\b/.test(rhsTrimmed);
-      const startCol = eqIdx !== -1
-        ? Math.max(0, line.indexOf(trimmed) + constMatch[0].length + eqIdx + 1)
-        : 0;
-
-      if (arrowHeader.isArrow || isFnExpr || (depth === 0 && trimmed.startsWith('export '))) {
-        const block = findTsJsBlockEnd(codeLines, i, {
-          expectParenHeader: arrowHeader.hasParenHeader || isFnExpr,
-          isArrowFunction: arrowHeader.isArrow,
-          startCol,
-        });
-        const isFunction = arrowHeader.isArrow || isFnExpr;
-        const isSameLineWithCallback =
-          isFunction
-          && block.endLine === lineNum
-          && block.bodyOpenCol >= 0
-          && hasRuntimeCallbackInSlice(line, block.bodyOpenCol + 1);
-        if (isSameLineWithCallback) {
-          emitSameLineBodyAmbiguities(line, block.bodyOpenCol, constMatch[2]!, lineNum, depth, entries);
-          i++;
+      if (eqIdx === -1) {
+        if (afterName.trimStart().startsWith(':')) {
+          i = findTsJsBlockEnd(maskedFile, i).endLine;
           continue;
         }
-        entries.push({
-          kind: isFunction ? 'function' : constMatch[1]!,
-          name: constMatch[2]!,
-          startLine: lineNum,
-          endLine: block.endLine,
-          depth,
-        });
-        if (isFunction && block.endLine > lineNum) {
-          containerEndStack.push({ endLine: block.endLine, kind: 'function' });
-          if (block.bodyOpenCol >= 0) {
-            scanRuntimeCallbacksOnLine(
-              codeLines,
-              block.bodyOpenLine - 1,
-              block.bodyOpenCol + 1,
-              containerEndStack.length,
-              entries,
-              containerEndStack,
-            );
-            i = block.bodyOpenLine;
-          } else {
-            i = block.arrowLine;
-          }
-        } else {
-          i = block.endLine;
-        }
-        continue;
-      }
-
-      if (eqIdx === -1) {
         skipAnonymous = true;
       } else {
+        const rhsTrimmed = afterName.slice(eqIdx + 1).trim();
+        const headerText = collectArrowHeaderText(codeLines, i, rhsTrimmed);
+        const arrowHeader = parseArrowHeader(headerText);
+        const isFnExpr = /^(?:async\s+)?function\b/.test(headerText.trimStart());
+        const startCol = Math.max(0, line.indexOf(trimmed) + constMatch[0].length + eqIdx + 1);
+
+        if (arrowHeader.isArrow || isFnExpr) {
+          const block = findTsJsBlockEnd(maskedFile, i, {
+            expectParenHeader: arrowHeader.hasParenHeader || isFnExpr,
+            isArrowFunction: arrowHeader.isArrow,
+            startCol,
+          });
+          i = recordCallableDeclaration(
+            maskedFile,
+            i,
+            'function',
+            constMatch[2]!,
+            constMatch[2]!,
+            block,
+            depth,
+            entries,
+            containerEndStack,
+          );
+          continue;
+        }
+
+        if (depth === 0 && trimmed.startsWith('export ')) {
+          const block = findTsJsBlockEnd(maskedFile, i, { startCol });
+          entries.push({
+            kind: constMatch[1]!,
+            name: constMatch[2]!,
+            startLine: lineNum,
+            endLine: block.endLine,
+            depth,
+          });
+          i = block.endLine;
+          continue;
+        }
+
         anonSearchStart = startCol;
       }
     }
 
     if (parentKind === 'class') {
       if (/^static\s*\{/.test(trimmed)) {
-        const block = findTsJsBlockEnd(codeLines, i);
+        const block = findTsJsBlockEnd(maskedFile, i);
         if (block.endLine > lineNum) {
           containerEndStack.push({ endLine: block.endLine, kind: 'block' });
           i = block.bodyOpenCol >= 0 ? block.bodyOpenLine : i + 1;
@@ -1366,49 +1660,24 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
         continue;
       }
 
-      const methodMatch = TS_METHOD_HEADER_RE.exec(trimmed);
-      if (methodMatch) {
-        const name = methodMatch[2]!;
-        if (!CONTROL_FLOW_KEYWORDS.has(name)) {
-          const block = findTsJsBlockEnd(codeLines, i, { expectParenHeader: true });
-          const openParenCol = line.indexOf('(', line.indexOf(name));
-          const paramSig = extractBalancedParamSig(lines[i]!, line, openParenCol);
-          const isSameLineWithCallback =
-            block.endLine === lineNum
-            && block.bodyOpenCol >= 0
-            && hasRuntimeCallbackInSlice(line, block.bodyOpenCol + 1);
-          if (isSameLineWithCallback) {
-            emitSameLineBodyAmbiguities(line, block.bodyOpenCol, name, lineNum, depth, entries);
-            i++;
-            continue;
-          }
-          entries.push({
-            kind: 'method',
-            name: `${name}${paramSig}`,
-            startLine: lineNum,
-            endLine: block.endLine,
-            depth,
-          });
-          if (block.endLine > lineNum) {
-            containerEndStack.push({ endLine: block.endLine, kind: 'method' });
-            if (block.bodyOpenCol >= 0) {
-              scanRuntimeCallbacksOnLine(
-                codeLines,
-                block.bodyOpenLine - 1,
-                block.bodyOpenCol + 1,
-                containerEndStack.length,
-                entries,
-                containerEndStack,
-              );
-              i = block.bodyOpenLine;
-            } else {
-              i = block.endLine;
-            }
-          } else {
-            i++;
-          }
-          continue;
-        }
+      const methodDecl = matchDeclarationWithGenerics(codeLines, i, TS_METHOD_PREFIX_RE, 2, '(');
+      if (methodDecl && !CONTROL_FLOW_KEYWORDS.has(methodDecl.name)) {
+        const block = findTsJsBlockEnd(maskedFile, i, { expectParenHeader: true });
+        const paramSig = methodDecl.openParenOnStartLine >= 0
+          ? extractBalancedParamSig(lines[i]!, line, methodDecl.openParenOnStartLine)
+          : '(...)';
+        i = recordCallableDeclaration(
+          maskedFile,
+          i,
+          'method',
+          methodDecl.name,
+          `${methodDecl.name}${paramSig}`,
+          block,
+          depth,
+          entries,
+          containerEndStack,
+        );
+        continue;
       }
 
       const fieldMatch = TS_CLASS_FIELD_RE.exec(trimmed);
@@ -1421,37 +1690,39 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
           const startCol = Math.max(0, line.indexOf(trimmed) + fieldMatch[0].length + eqIdx + 1);
           const headerText = collectArrowHeaderText(codeLines, i, rhsTrimmed);
           const arrowHeader = parseArrowHeader(headerText);
-          const isFnExpr = /^(?:async\s+)?function\b/.test(rhsTrimmed);
+          const isFnExpr = /^(?:async\s+)?function\b/.test(headerText.trimStart());
           if (arrowHeader.isArrow || isFnExpr) {
-            const block = findTsJsBlockEnd(codeLines, i, {
+            const block = findTsJsBlockEnd(maskedFile, i, {
               expectParenHeader: arrowHeader.hasParenHeader || isFnExpr,
               isArrowFunction: arrowHeader.isArrow,
               startCol,
             });
-            entries.push({
-              kind: 'method',
-              name: fieldName,
-              startLine: lineNum,
-              endLine: block.endLine,
+            i = recordCallableDeclaration(
+              maskedFile,
+              i,
+              'method',
+              fieldName,
+              fieldName,
+              block,
               depth,
-            });
-            if (block.endLine > lineNum) {
-              containerEndStack.push({ endLine: block.endLine, kind: 'method' });
-              i = block.bodyOpenCol >= 0 ? block.bodyOpenLine : block.arrowLine;
-            } else {
-              i = block.endLine;
-            }
+              entries,
+              containerEndStack,
+            );
             continue;
           }
-          const block = findTsJsBlockEnd(codeLines, i, { startCol });
+          const block = findTsJsBlockEnd(maskedFile, i, { startCol });
           if (block.endLine > lineNum) {
             containerEndStack.push({ endLine: block.endLine, kind: 'field' });
-            scanRuntimeCallbacksOnLine(codeLines, i, startCol, containerEndStack.length, entries, containerEndStack);
+            scanRuntimeCallbacksOnLine(maskedFile, i, startCol, containerEndStack.length, entries, containerEndStack);
             i++;
             continue;
           }
-          scanRuntimeCallbacksOnLine(codeLines, i, startCol, depth, entries, containerEndStack);
+          scanRuntimeCallbacksOnLine(maskedFile, i, startCol, depth, entries, containerEndStack);
           i++;
+          continue;
+        }
+        if (afterName.trimStart().startsWith(':')) {
+          i = findTsJsBlockEnd(maskedFile, i).endLine;
           continue;
         }
         skipAnonymous = true;
@@ -1463,7 +1734,7 @@ function parseTsJsOutline(lines: string[]): OutlineEntry[] {
       && !/^(?:export\s+)?(?:type|interface|declare)\b/.test(trimmed)
       && !/^[A-Za-z_$#][\w$]*\??\s*:\s*[^=]*=>[^=]*;$/.test(trimmed)
     ) {
-      scanRuntimeCallbacksOnLine(codeLines, i, anonSearchStart, depth, entries, containerEndStack);
+      scanRuntimeCallbacksOnLine(maskedFile, i, anonSearchStart, depth, entries, containerEndStack);
     }
     i++;
   }

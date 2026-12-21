@@ -819,6 +819,135 @@ describe('batch_outline tool', () => {
     const outline = textOf(await outlineTool.handler({ path: rel }, workspaceDir));
     assert.match(outline, /^function outer\(\) \[2-9\]\n  function inner\(\) \[4-6\]$/m);
   });
+
+  it('handles multiline templates, ternary/nullish/comment continuations, nested generics, wrapped arrows, and shared-line classes', async () => {
+    const rel = 'src/round2-regressions.ts';
+    fs.writeFileSync(path.join(workspaceDir, rel), [
+      'export const ROUTING = `${PREFIX} first`',
+      '  + " second"',
+      '  + " third";',
+      'export const sql = () => `',
+      '  SELECT *',
+      '`;',
+      'export function makeKey(id: string): `prefix:${string}` {',
+      '  return `prefix:${id}`;',
+      '}',
+      'export const resolveMode = (flag: boolean) =>',
+      '  flag',
+      '    ? "fast"',
+      '    : "safe";',
+      'export const getHost = (env: { HOST?: string }) =>',
+      '  env.HOST',
+      '    ?? "localhost";',
+      'export const compute = (x: number) =>',
+      '  // explain why',
+      '  x + 1;',
+      'export function flatten<T extends Array<string>>(items: T): string[] {',
+      '  return items;',
+      '}',
+      'export function transform<',
+      '  TInput,',
+      '  TOutput,',
+      '>(input: TInput): TOutput {',
+      '  return input as unknown as TOutput;',
+      '}',
+      'export type ReturnOf<F extends (...args: unknown[]) => unknown> = F;',
+      'export const wrappedArrow =',
+      '  (input: string): string => {',
+      '    return input.trim();',
+      '  };',
+      'export const processAll = (items: string[]) => items.map((x) => {',
+      '  return "exprCbMarker" + x;',
+      '});',
+      'const inlineExprCb = () => [1].map((x) => "inlineExprMarker" + x);',
+      'class Widgets {',
+      '  findAll<T extends Record<string, unknown>>(filter: T): T[] {',
+      '    return [filter];',
+      '  }',
+      '  onClick = (items: string[]) => { items.forEach((x) => {',
+      '    return "fieldCbMarker" + x;',
+      '  }); };',
+      '  inlineField = () => [1].map((x) => "fieldInlineMarker" + x);',
+      '}',
+      'let typedOnly: (',
+      '  err: Error,',
+      ') => {',
+      '  ok: boolean;',
+      '};',
+      'const { cb }: { cb: (x: string) => { ok: boolean } } = getOpts();',
+      'function hostObjMethod() {',
+      '  const pi = {',
+      '    on(name: string, handler: (e: unknown, ctx: unknown) => Promise<unknown> | unknown) {',
+      '      return "ompHandlerMarker" + name + String(handler);',
+      '    },',
+      '  };',
+      '  return pi;',
+      '}',
+      'class A {',
+      '  dupRun() { return 1; }',
+      '} class B {',
+      '  dupRun() { return 2; }',
+      '}',
+      'class OneLiner { dupFoo() { return 1; } }',
+      'class Standard {',
+      '  dupFoo() { return 2; }',
+      '}',
+      'function leakFoo() {',
+      '  return "leakFooBody";',
+      '} function leakBar() { return 2; }',
+      'function outerScope() {',
+      '  function s1() { return 1; } function s2() {',
+      '    return "insideS2Marker";',
+      '  }',
+      '}',
+      'function headerOuter() { function headerDup() { return 1; }',
+      '  return 2;',
+      '}',
+      'function headerDup() { return 999; }',
+    ].join('\n'));
+
+    const outline = textOf(await outlineTool.handler({ path: rel }, workspaceDir));
+    assert.match(outline, /const ROUTING \[1-3\]/);
+    assert.match(outline, /function sql \[4-6\]/);
+    assert.match(outline, /function makeKey\(id: string\) \[7-9\]/);
+    assert.match(outline, /function resolveMode \[10-13\]/);
+    assert.match(outline, /function getHost \[14-16\]/);
+    assert.match(outline, /function compute \[17-19\]/);
+    assert.match(outline, /function flatten\(items: T\) \[20-22\]/);
+    assert.match(outline, /function transform\(\.\.\.\) \[23-28\]/);
+    assert.match(outline, /type ReturnOf \[29-29\]/);
+    assert.match(outline, /function wrappedArrow \[30-33\]/);
+    assert.match(outline, /  method findAll\(filter: T\) \[39-41\]/);
+
+    const search = textOf(await batchSearchTool.handler({
+      queries: [
+        { pattern: 'exprCbMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'inlineExprMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'fieldCbMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'fieldInlineMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'ompHandlerMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'insideS2Marker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'leakFooBody', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+      ],
+    }, workspaceDir));
+    assert.match(search, /round2-regressions\.ts:35 \[unclassified\]/);
+    assert.match(search, /round2-regressions\.ts:37 \[unclassified\]/);
+    assert.match(search, /round2-regressions\.ts:43 \[unclassified\]/);
+    assert.match(search, /round2-regressions\.ts:45 \[unclassified\]/);
+    assert.match(search, /round2-regressions\.ts:53-60 hostObjMethod <- 56/);
+    assert.match(search, /round2-regressions\.ts:75 \[unclassified\]/);
+    assert.match(search, /round2-regressions\.ts:71 \[unclassified\]/);
+
+    const readAmbig = textOf(await readRangesTool.handler({
+      path: rel,
+      symbols: ['ROUTING', 'dupRun', 'dupFoo', 'leakFoo', 'headerDup'],
+    }, workspaceDir));
+    assert.match(readAmbig, /round2-regressions\.ts:1-3/);
+    assert.match(readAmbig, /ambiguous symbol "dupRun": 2 matches/);
+    assert.match(readAmbig, /ambiguous symbol "dupFoo": 2 matches/);
+    assert.match(readAmbig, /ambiguous symbol "leakFoo": shares line 70/);
+    assert.match(readAmbig, /ambiguous symbol "headerDup": 2 matches/);
+  });
   it('extracts symbols and line ranges for TS, Python, Markdown, JSON, and YAML', async () => {
     const res = await outlineTool.handler(
       {
