@@ -206,6 +206,8 @@ describe('TurnlessMcpServer handleMessage', () => {
       tools.map((t) => t.name),
       ['batch_search', 'batch_outline', 'batch_read', 'batch_edit', 'batch_check'],
     );
+    const search = tools.find((tool) => tool.name === 'batch_search');
+    assert.ok(search.inputSchema.properties.queries.items.properties.outputMode.enum.includes('symbols'));
     const payloadStr = JSON.stringify({ tools });
     const bytes = Buffer.byteLength(payloadStr, 'utf8');
     assert.ok(bytes > 500 && bytes < 8000, `Unexpected tools/list schema size: ${bytes} bytes`);

@@ -98,6 +98,50 @@ after(() => {
 });
 
 describe('batch_search rg output', () => {
+  it('keeps a partial long matching rg line visible', { skip: !hasRg && 'rg not available' }, async () => {
+    const file = path.join(workspaceDir, 'src/long-rg.ts');
+    fs.writeFileSync(file, `longRgMarker ${'x'.repeat(150 * 1024)}\n`);
+    try {
+      const out = textOf(await mods.search.batchSearchTool.handler({
+        pattern: 'longRgMarker', path: 'src/long-rg.ts', outputMode: 'content',
+      }, workspaceDir));
+      assert.match(out, /long-rg\.ts:1: longRgMarker/);
+      assert.doesNotMatch(out, /\(no matches\)/);
+    } finally {
+      fs.rmSync(file);
+    }
+  });
+
+  it('finds symbols when matched content contains Unicode line separators', { skip: !hasRg && 'rg not available' }, async () => {
+    const file = path.join(workspaceDir, 'src/unicode-separators.ts');
+    fs.writeFileSync(file, 'function target() { return "unicodeMarker\u2028\u2029"; }\n');
+    try {
+      const out = textOf(await mods.search.batchSearchTool.handler({
+        pattern: 'unicodeMarker', path: 'src/unicode-separators.ts', outputMode: 'symbols',
+      }, workspaceDir));
+      assert.match(out, /unicode-separators\.ts:1-1 target <- 1/);
+      assert.doesNotMatch(out, /\(no matches\)/);
+    } finally {
+      fs.rmSync(file);
+    }
+  });
+
+  it('does not attribute newline-bearing paths to another file', { skip: (!hasRg || process.platform === 'win32') && 'requires rg and POSIX filenames' }, async () => {
+    const dir = path.join(workspaceDir, 'src/newline-path');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'prefix\nother.ts'), 'function actual() { return newlineMarker; }\n');
+    fs.writeFileSync(path.join(dir, 'other.ts'), 'function unrelated() { return 0; }\n');
+    try {
+      const out = textOf(await mods.search.batchSearchTool.handler({
+        pattern: 'newlineMarker', path: 'src/newline-path', outputMode: 'symbols',
+      }, workspaceDir));
+      assert.match(out, /incomplete.*queries: 1/);
+      assert.doesNotMatch(out, /other\.ts:1-1 unrelated/);
+    } finally {
+      fs.rmSync(dir, { recursive: true });
+    }
+  });
+
   it('keeps backslashes in matched line content and normalizes only the path', { skip: !hasRg && 'rg not available' }, async () => {
     const res = await mods.search.batchSearchTool.handler(
       { queries: [{ pattern: 'winPath', path: 'src' }] },
@@ -106,6 +150,448 @@ describe('batch_search rg output', () => {
     const out = textOf(res);
     assert.match(out, /src\/paths\.ts:1:/);
     assert.ok(out.includes('C:\\\\Users\\\\dev\\\\file.txt'), `content backslashes lost: ${out}`);
+  });
+});
+
+describe('batch_search symbol locations', () => {
+  const fixture = 'src/symbol-fixture.ts';
+  const source = [
+    'class First {',
+    '  same() {',
+    '    const marker = 1;',
+    '    return marker;',
+    '  }',
+    '}',
+    'class Second {',
+    '  same() {',
+    '    return marker;',
+    '  }',
+    '}',
+    '// marker outside',
+  ].join('\n');
+
+  it('groups actual matches by definition and provides readable addresses on both backends', async () => {
+    fs.writeFileSync(path.join(workspaceDir, fixture), source);
+    for (const sortBy of ['path', 'mtime']) {
+      const out = textOf(await mods.search.batchSearchTool.handler({ queries: [
+        { pattern: 'marker', path: fixture, outputMode: 'symbols', sortBy },
+        { pattern: 'return marker', path: fixture, outputMode: 'content', contextLines: 1, sortBy },
+      ] }, workspaceDir));
+      assert.match(out, /src\/symbol-fixture\.ts:2-5 First\.same <- 3,4/);
+      assert.match(out, /src\/symbol-fixture\.ts:8-10 Second\.same <- 9/);
+      assert.match(out, /src\/symbol-fixture\.ts:12 \[unclassified\]/);
+      assert.match(out, /src\/symbol-fixture\.ts:2-5 First\.same <- 4/);
+      const read = textOf(await mods.read.readRangesTool.handler({ specs: [
+        `${fixture}:2-5`, `${fixture}:8-10`,
+      ] }, workspaceDir));
+      assert.match(read, /const marker = 1/);
+      assert.match(read, /=== src\/symbol-fixture\.ts/);
+    }
+  });
+
+  it('reads addresses emitted by both modes across multiple files', async () => {
+    const second = 'src/round-trip-second.ts';
+    fs.writeFileSync(path.join(workspaceDir, fixture), 'function first() {\n  return "roundtrip-first";\n}\n');
+    fs.writeFileSync(path.join(workspaceDir, second), 'function second() {\n  return "roundtrip-second";\n}\n');
+    const out = textOf(await mods.search.batchSearchTool.handler({ queries: [
+      { pattern: 'roundtrip-first', path: fixture, outputMode: 'symbols', sortBy: 'mtime' },
+      { pattern: 'roundtrip-second', path: second, outputMode: 'content', sortBy: 'mtime' },
+    ] }, workspaceDir));
+    const addresses = [...out.matchAll(/^(src\/[^\s:]+:\d+-\d+) \w+ <- \d+$/gm)].map((match) => match[1]);
+    assert.deepEqual(addresses, [`${fixture}:1-3`, `${second}:1-3`]);
+    const read = textOf(await mods.read.readRangesTool.handler({ specs: addresses }, workspaceDir));
+    assert.match(read, /function first\(\) \{[\s\S]*return "roundtrip-first";/);
+    assert.match(read, /function second\(\) \{[\s\S]*return "roundtrip-second";/);
+    fs.rmSync(path.join(workspaceDir, second));
+  });
+
+  it('selects named functions inside anonymous callbacks and rejects overlapping definition lines', async () => {
+    fs.writeFileSync(path.join(workspaceDir, fixture), [
+      'items.map(() => {',
+      '  function inner() {',
+      '    return innerMarker;',
+      '  }',
+      '});',
+      'class Example {',
+      '  first() {',
+      '    return overlapMarker;',
+      '  } second() { return other; }',
+      '}',
+    ].join('\n'));
+    const out = textOf(await mods.search.batchSearchTool.handler({ queries: [
+      { pattern: 'innerMarker', path: fixture, outputMode: 'symbols', sortBy: 'mtime' },
+      { pattern: 'overlapMarker', path: fixture, outputMode: 'symbols', sortBy: 'mtime' },
+    ] }, workspaceDir));
+    assert.match(out, /symbol-fixture\.ts:2-4 .*inner <- 3/);
+    assert.match(out, /symbol-fixture\.ts:8 \[unclassified\]/);
+    assert.doesNotMatch(out, /symbol-fixture\.ts:7-9/);
+  });
+
+  it('reports both omissions when a symbols warning needs space', async () => {
+    fs.writeFileSync(path.join(workspaceDir, fixture), `function target() {\n  return "${'x'.repeat(80)}";\n}\n`);
+    const content = { pattern: 'x', path: fixture, outputMode: 'content', sortBy: 'mtime', maxResults: 1 };
+    const symbols = { pattern: 'x', path: fixture, outputMode: 'symbols', sortBy: 'mtime', maxResults: 1 };
+    const baseline = textOf(await mods.search.batchSearchTool.handler({ queries: [content, symbols], maxChars: 200 }, workspaceDir));
+    assert.ok(baseline.length <= 200);
+    assert.match(baseline, /\[content truncated\]/);
+    assert.match(baseline, /incomplete.*queries: 2/);
+    assert.doesNotMatch(baseline, /\[truncated:/);
+    assert.doesNotMatch(baseline, /\[search results incomplete\]/);
+  });
+
+  it('retains the content truncation warning alongside an incomplete symbols warning', async () => {
+    fs.writeFileSync(path.join(workspaceDir, fixture), `function target() { return "${'x'.repeat(500)}"; }\n`);
+    const out = textOf(await mods.search.batchSearchTool.handler({
+      queries: [
+        { pattern: 'x', path: fixture, outputMode: 'content', sortBy: 'mtime' },
+        { pattern: 'x', path: fixture, outputMode: 'symbols', sortBy: 'mtime' },
+      ],
+      maxChars: 200,
+    }, workspaceDir));
+    assert.ok(out.length <= 200);
+    assert.match(out, /\[truncated: showed \d+ of/);
+    assert.match(out, /incomplete.*queries: 2/);
+  });
+
+  it('warns when making room for symbols removes previously untruncated content', async () => {
+    fs.writeFileSync(path.join(workspaceDir, fixture), `function target() { return "${'x'.repeat(95)}"; }\n`);
+    const out = textOf(await mods.search.batchSearchTool.handler({
+      queries: [
+        { pattern: 'x', path: fixture, outputMode: 'content', sortBy: 'mtime' },
+        { pattern: 'x', path: fixture, outputMode: 'symbols', sortBy: 'mtime' },
+      ],
+      maxChars: 200,
+    }, workspaceDir));
+    assert.match(out, /\[(?:content truncated|truncated:)/);
+    assert.match(out, /incomplete.*queries: 2/);
+    assert.ok(out.length <= 200);
+  });
+
+  it('identifies every incomplete symbols query under a tight budget', async () => {
+    fs.writeFileSync(path.join(workspaceDir, fixture), 'function target() { return marker; }\n');
+    const out = textOf(await mods.search.batchSearchTool.handler({
+      queries: [1, 2].map(() => ({ pattern: 'marker', path: fixture, outputMode: 'symbols', sortBy: 'mtime' })),
+      maxChars: 200,
+    }, workspaceDir));
+    assert.ok(out.length <= 200);
+    assert.match(out, /incomplete/);
+    assert.match(out, /symbol-fixture\.ts:1-1 target <- 1/);
+    assert.match(out, /queries: 2\b/);
+  });
+
+  it('keeps both omission notices within the budget for all twenty queries', async () => {
+    const marker = 'x'.repeat(600);
+    fs.writeFileSync(path.join(workspaceDir, fixture), `function target() { return "${marker}"; }\n`);
+    const out = textOf(await mods.search.batchSearchTool.handler({
+      queries: Array.from({ length: 20 }, () => ({
+        pattern: marker, path: fixture, outputMode: 'symbols', sortBy: 'mtime',
+      })),
+      maxChars: 200,
+    }, workspaceDir));
+    assert.ok(out.length <= 200);
+    assert.match(out, /\[content truncated\]|\[truncated:/);
+    assert.match(out, /incomplete.*queries: 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20/);
+  });
+
+  it('round-trips literal backslashes without confusing a different file', { skip: process.platform === 'win32' }, async () => {
+    const literal = 'src/backslash\\target.ts';
+    const other = 'src/backslash/target.ts';
+    fs.mkdirSync(path.join(workspaceDir, 'src/backslash'), { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, literal), 'function correct() {\n  return backslashMarker;\n}\n');
+    fs.writeFileSync(path.join(workspaceDir, other), 'function wrong() {\n  return backslashMarker;\n}\n');
+    try {
+      for (const sortBy of ['path', 'mtime']) {
+        const direct = textOf(await mods.search.batchSearchTool.handler({
+          pattern: 'backslashMarker', path: literal, outputMode: 'symbols', sortBy,
+        }, workspaceDir));
+        assert.ok(direct.includes(`${literal}:1-3 correct <- 2`), `direct (${sortBy}) failed: ${direct}`);
+        assert.doesNotMatch(direct, /wrong/);
+
+        const dirSearch = textOf(await mods.search.batchSearchTool.handler({
+          pattern: 'backslashMarker', path: 'src', outputMode: 'symbols', sortBy,
+        }, workspaceDir));
+        assert.ok(dirSearch.includes(`${literal}:1-3 correct <- 2`), `dir (${sortBy}) missing literal: ${dirSearch}`);
+        assert.ok(dirSearch.includes(`${other}:1-3 wrong <- 2`), `dir (${sortBy}) missing other: ${dirSearch}`);
+      }
+      const read = textOf(await mods.read.readRangesTool.handler({ specs: [`${literal}:1-3`] }, workspaceDir));
+      assert.match(read, /function correct/);
+      assert.doesNotMatch(read, /function wrong/);
+    } finally {
+      fs.rmSync(path.join(workspaceDir, literal));
+      fs.rmSync(path.join(workspaceDir, 'src/backslash'), { recursive: true });
+    }
+  });
+
+  it('omits addresses with Unicode line separators that batch_read cannot parse', async () => {
+    const files = ['src/line\u2028separator.ts', 'src/paragraph\u2029separator.ts'];
+    for (const file of files) fs.writeFileSync(path.join(workspaceDir, file), 'function target() { return separatorPathMarker; }\n');
+    try {
+      const out = textOf(await mods.search.batchSearchTool.handler({
+        pattern: 'separatorPathMarker', path: 'src', outputMode: 'symbols', sortBy: 'mtime',
+      }, workspaceDir));
+      assert.match(out, /incomplete.*queries: 1/);
+      for (const file of files) assert.ok(!out.includes(`${file}:1`));
+    } finally {
+      for (const file of files) fs.rmSync(path.join(workspaceDir, file));
+    }
+  });
+
+  it('warns when a long query header leaves no room for symbols', async () => {
+    const marker = 'x'.repeat(170);
+    fs.writeFileSync(path.join(workspaceDir, fixture), `function target() { return "${marker}"; }\n`);
+    const out = textOf(await mods.search.batchSearchTool.handler({
+      pattern: marker, path: fixture, outputMode: 'symbols', sortBy: 'mtime', maxChars: 200,
+    }, workspaceDir));
+    assert.ok(out.length <= 200);
+    assert.match(out, /incomplete.*queries: 1/);
+  });
+
+  it('does not emit unsafe read addresses for paths with trailing whitespace', { skip: process.platform === 'win32' }, async () => {
+    const file = path.join(workspaceDir, 'src/unsafe-symbol.ts ');
+    fs.writeFileSync(file, 'function target() { return unsafeMarker; }\n');
+    try {
+      const out = textOf(await mods.search.batchSearchTool.handler({
+        pattern: 'unsafeMarker', path: 'src', outputMode: 'symbols', sortBy: 'mtime',
+      }, workspaceDir));
+      assert.match(out, /incomplete.*queries: 1/);
+      assert.doesNotMatch(out, /unsafe-symbol\.ts :1/);
+    } finally {
+      fs.rmSync(file);
+    }
+  });
+
+  it('does not repeat parent names across anonymous callbacks', async () => {
+    fs.writeFileSync(path.join(workspaceDir, fixture), [
+      'function outer() {',
+      '  items.map(() => {',
+      '    function inner() {',
+      '      return nestedMarker;',
+      '    }',
+      '  });',
+      '}',
+    ].join('\n'));
+    const out = textOf(await mods.search.batchSearchTool.handler({
+      pattern: 'nestedMarker', path: fixture, outputMode: 'symbols', sortBy: 'mtime',
+    }, workspaceDir));
+    assert.match(out, /outer\.inner <- 4/);
+    assert.doesNotMatch(out, /outer\.outer\.inner/);
+  });
+
+  it('keeps content output unchanged without unclassified hints when Node reaches maxResults', async () => {
+    fs.writeFileSync(path.join(workspaceDir, fixture), 'marker one\nmarker two\n');
+    const out = textOf(await mods.search.batchSearchTool.handler({
+      pattern: 'marker', path: fixture, outputMode: 'content', sortBy: 'mtime', maxResults: 1,
+    }, workspaceDir));
+    assert.match(out, /marker one/);
+    assert.doesNotMatch(out, /marker two|\[search results incomplete\]|function locations|\[unclassified\]/);
+  });
+
+  it('does not let non-function content matches burn the 30-item budget for later function hints', async () => {
+    const plain = 'src/plain-constants.ts';
+    const fns = 'src/real-functions.ts';
+    fs.writeFileSync(path.join(workspaceDir, plain), Array.from({ length: 35 }, (_, i) => `const item${i} = "plainHintMarker";`).join('\n'));
+    fs.writeFileSync(path.join(workspaceDir, fns), 'function targetFn() {\n  return "fnHintMarker";\n}\n');
+    try {
+      const out = textOf(await mods.search.batchSearchTool.handler({
+        queries: [
+          { pattern: 'plainHintMarker', path: plain, outputMode: 'content', sortBy: 'mtime' },
+          { pattern: 'fnHintMarker', path: fns, outputMode: 'content', sortBy: 'mtime' },
+        ],
+      }, workspaceDir));
+      assert.doesNotMatch(out, /## \[1\] function locations|\[unclassified\]/);
+      assert.match(out, /## \[2\] function locations\nsrc\/real-functions\.ts:1-3 targetFn <- 2/);
+    } finally {
+      fs.rmSync(path.join(workspaceDir, plain));
+      fs.rmSync(path.join(workspaceDir, fns));
+    }
+  });
+
+  it('reports incomplete results and does not cut addresses at the output budget', async () => {
+    fs.writeFileSync(path.join(workspaceDir, fixture), source);
+    const out = textOf(await mods.search.batchSearchTool.handler({ queries: [
+      { pattern: 'marker', path: fixture, outputMode: 'symbols', maxResults: 1, sortBy: 'mtime' },
+    ], maxChars: 200 }, workspaceDir));
+    assert.ok(out.length <= 200);
+    assert.match(out, /incomplete/);
+    assert.match(out, /src\/symbol-fixture\.ts:2-5 First\.same <- 3/);
+  });
+
+  it('does not merge same-line definitions or classify matches inside anonymous functions', async () => {
+    fs.writeFileSync(path.join(workspaceDir, fixture), [
+      'function outer() {',
+      '  return items.map((x) => {',
+      '    return x.marker;',
+      '  });',
+      '}',
+      'function one() { return marker; } function two() { return marker; }',
+    ].join('\n'));
+    const out = textOf(await mods.search.batchSearchTool.handler({
+      pattern: 'marker', path: fixture, outputMode: 'symbols', sortBy: 'mtime',
+    }, workspaceDir));
+    assert.match(out, /symbol-fixture\.ts:3 \[unclassified\]/);
+    assert.match(out, /symbol-fixture\.ts:6 \[unclassified\]/);
+  });
+
+  it('keeps character and UTF-8 budgets with many multibyte locations', async () => {
+    const dir = path.join(workspaceDir, 'src', '符号');
+    fs.mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 12; i++) {
+      fs.writeFileSync(path.join(dir, `文件${i}.ts`), 'function target() {\n  return marker;\n}\n');
+    }
+    const out = textOf(await mods.search.batchSearchTool.handler({
+      pattern: 'marker', path: 'src/符号', outputMode: 'symbols', sortBy: 'mtime', maxChars: 400,
+    }, workspaceDir));
+    assert.ok(out.length <= 400);
+    assert.ok(Buffer.byteLength(out, 'utf8') <= 65536);
+    assert.match(out, /incomplete/);
+    assert.ok(out.split('\n').filter((line) => line.includes(' <- ')).every((line) => / <- 2$/.test(line)));
+  });
+
+  it('keeps oversized files unclassified rather than reading them for symbols', async () => {
+    const large = path.join(workspaceDir, 'src/oversized-symbol.ts');
+    fs.writeFileSync(large, `function target() {\n  return marker;\n}\n${' '.repeat(4 * 1024 * 1024)}`);
+    const out = textOf(await mods.search.batchSearchTool.handler({
+      pattern: 'marker', path: 'src/oversized-symbol.ts', outputMode: 'symbols', sortBy: 'mtime',
+    }, workspaceDir));
+    assert.match(out, /oversized-symbol\.ts:2 \[unclassified\]/);
+    fs.rmSync(large);
+  });
+
+  it('refreshes ranges after a file changes and does not analyze count output', async () => {
+    fs.writeFileSync(path.join(workspaceDir, fixture), `\n${source}`);
+    const updated = textOf(await mods.search.batchSearchTool.handler({ queries: [
+      { pattern: 'marker', path: fixture, outputMode: 'symbols', sortBy: 'mtime' },
+      { pattern: 'marker', path: fixture, outputMode: 'count', sortBy: 'mtime' },
+    ] }, workspaceDir));
+    assert.match(updated, /src\/symbol-fixture\.ts:3-6 First\.same <- 4,5/);
+    assert.match(updated, /src\/symbol-fixture\.ts:4/);
+  });
+
+  it('matches rg and pure-Node output across spaces, dashes, contextLines+maxResults, and multi-query batches', { skip: !hasRg && 'rg not available' }, async () => {
+    const dir = path.join(workspaceDir, 'src/dir with space/sub-dir');
+    fs.mkdirSync(dir, { recursive: true });
+    const f1 = 'src/dir with space/sub-dir/a-file.ts';
+    const f2 = 'src/dir with space/sub-dir/b-file.ts';
+    fs.writeFileSync(path.join(workspaceDir, f1), [
+      'export function alpha() {',
+      '  const x = "parityToken";',
+      '  const y = "afterOne";',
+      '  return x + y;',
+      '}',
+      'export function beta() {',
+      '  const pre = 1;',
+      '  const z = "parityToken";',
+      '  return pre + z.length;',
+      '}',
+    ].join('\n'));
+    fs.writeFileSync(path.join(workspaceDir, f2), [
+      'export function gamma() {',
+      '  const one = "adjToken";',
+      '  const two = "adjToken";',
+      '  return one + two;',
+      '}',
+    ].join('\n'));
+    // Force identical deterministic mtimes so mtime fallback sorts identically by path.
+    const fixedTime = new Date(Date.now() - 5000);
+    fs.utimesSync(path.join(workspaceDir, f1), fixedTime, fixedTime);
+    fs.utimesSync(path.join(workspaceDir, f2), fixedTime, fixedTime);
+    try {
+      const queriesFor = (sortBy) => [
+        { pattern: 'parityToken', path: 'src/dir with space', outputMode: 'content', contextLines: 1, maxResults: 1, sortBy },
+        { pattern: 'adjToken', path: f2, outputMode: 'content', contextLines: 1, maxResults: 1, sortBy },
+        { pattern: 'Token', path: 'src/dir with space', outputMode: 'symbols', sortBy },
+      ];
+      const rgOut = textOf(await mods.search.batchSearchTool.handler({ queries: queriesFor('path') }, workspaceDir));
+      const nodeOut = textOf(await mods.search.batchSearchTool.handler({ queries: queriesFor('mtime') }, workspaceDir));
+      assert.equal(rgOut, nodeOut);
+      // Verify non-adjacent maxResults=1 did not leak match #2 separator or pre-context.
+      assert.doesNotMatch(rgOut, /a-file\.ts-7-/);
+      // Verify adjacent maxResults=1 rendered line 3 as post-context (`-3-`), not a match (`:3:`).
+      assert.match(rgOut, /b-file\.ts-3-   const two = "adjToken";/);
+    } finally {
+      fs.rmSync(path.join(workspaceDir, 'src/dir with space'), { recursive: true, force: true });
+    }
+  });
+
+  it('enforces 30-item and 1500-char caps, rejects non-text symbols mode, skips binary/symlink, and disambiguates parent/overload scopes', async () => {
+    // Non-text queries must reject outputMode: "symbols"
+    for (const type of ['glob', 'fuzzy', 'git']) {
+      const bad = await mods.search.batchSearchTool.handler({
+        queries: [{ type, pattern: type === 'git' ? 'status' : '*.ts', outputMode: 'symbols' }],
+      }, workspaceDir);
+      assert.equal(bad.isError, true);
+      assert.match(textOf(bad), /symbols mode requires text or regex/);
+    }
+
+    // 30-item cap in symbols mode + 1500-char cap in content hints
+    const manyFile = 'src/many-functions.ts';
+    const manyLines = Array.from({ length: 35 }, (_, i) =>
+      `function veryLongFunctionNameForBudgetTestingNumber${String(i).padStart(2, '0')}() {\n  return "capMarker${i}";\n}`).join('\n');
+    fs.writeFileSync(path.join(workspaceDir, manyFile), `${manyLines}\n`);
+
+    // Same-name functions across two parent scopes and two class overloads
+    const scopeFile = 'src/parent-overload.ts';
+    fs.writeFileSync(path.join(workspaceDir, scopeFile), [
+      'function parentA() {',
+      '  function dup() { return "scopeDupA"; }',
+      '  return dup();',
+      '}',
+      'function parentB() {',
+      '  function dup() { return "scopeDupB"; }',
+      '  return dup();',
+      '}',
+      'class Codec {',
+      '  decode(v: string): string; // overloadDup',
+      '  decode(v: number): number; // overloadDup',
+      '  decode(v: string | number) { return v; }',
+      '}',
+    ].join('\n'));
+
+    // Binary file must stay unclassified
+    const binFile = 'src/bin-symbol.ts';
+    fs.writeFileSync(path.join(workspaceDir, binFile), Buffer.from('function bin() {\0return "binMarker";}\n'));
+
+    try {
+      const symOut = textOf(await mods.search.batchSearchTool.handler({
+        pattern: 'capMarker', path: manyFile, outputMode: 'symbols', sortBy: 'mtime', maxChars: 32000,
+      }, workspaceDir));
+      const symItems = symOut.split('\n').filter((line) => line.includes(' <- '));
+      assert.equal(symItems.length, 30);
+      assert.match(symOut, /incomplete/);
+
+      const contentOut = textOf(await mods.search.batchSearchTool.handler({
+        pattern: 'capMarker', path: manyFile, outputMode: 'content', sortBy: 'mtime', maxChars: 32000,
+      }, workspaceDir));
+      const hintStart = contentOut.indexOf('\n\n## [1] function locations');
+      assert.ok(hintStart > 0);
+      const hintBlock = contentOut.slice(hintStart);
+      assert.ok(hintBlock.length <= 1500, `Expected content hints <= 1500 chars, got ${hintBlock.length}`);
+
+      const scopeOut = textOf(await mods.search.batchSearchTool.handler({
+        queries: [
+          { pattern: 'scopeDup', path: scopeFile, outputMode: 'symbols', sortBy: 'mtime' },
+          { pattern: 'overloadDup', path: scopeFile, outputMode: 'symbols', sortBy: 'mtime' },
+        ],
+      }, workspaceDir));
+      assert.match(scopeOut, /parent-overload\.ts:2-2 parentA\.dup <- 2/);
+      assert.match(scopeOut, /parent-overload\.ts:6-6 parentB\.dup <- 6/);
+      assert.match(scopeOut, /parent-overload\.ts:10-10 Codec\.decode <- 10/);
+      assert.match(scopeOut, /parent-overload\.ts:11-11 Codec\.decode <- 11/);
+      const readBack = textOf(await mods.read.readRangesTool.handler({
+        specs: [`${scopeFile}:2-2`, `${scopeFile}:6-6`, `${scopeFile}:10-10`, `${scopeFile}:11-11`],
+      }, workspaceDir));
+      assert.match(readBack, /scopeDupA/);
+      assert.match(readBack, /scopeDupB/);
+      assert.match(readBack, /decode\(v: string\): string;/);
+      assert.match(readBack, /decode\(v: number\): number;/);
+
+      const binOut = textOf(await mods.search.batchSearchTool.handler({
+        pattern: 'binMarker', path: binFile, outputMode: 'symbols', sortBy: 'mtime',
+      }, workspaceDir));
+      assert.doesNotMatch(binOut, /bin <-/);
+    } finally {
+      for (const rel of [manyFile, scopeFile, binFile]) fs.rmSync(path.join(workspaceDir, rel), { force: true });
+    }
   });
 });
 

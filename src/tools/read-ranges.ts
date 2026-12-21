@@ -3,7 +3,11 @@ import { clampMaxChars, clipLongLine, HARD_MAX_BYTES } from '../core/budget.js';
 import { isBinaryBuffer } from '../core/fs-utils.js';
 import { resolveRootCwd, resolveSafePath } from '../core/safety.js';
 import type { McpToolDefinition, ToolCallResult, ToolHandlerContext } from '../mcp/server.js';
-import { parseFileOutline, type OutlineEntry } from './outline.js';
+import {
+  indexOutlineEntries,
+  parseFileOutline,
+  type IndexedOutlineSymbol,
+} from './outline.js';
 
 interface FileRangeRequest {
   path: string;
@@ -16,11 +20,7 @@ function isWholeFileRequest(req: FileRangeRequest): boolean {
   return req.ranges.length === 0 && req.symbols.length === 0;
 }
 
-interface IndexedSymbol {
-  entry: OutlineEntry;
-  baseName: string;
-  qualifiedName: string;
-}
+type IndexedSymbol = IndexedOutlineSymbol;
 
 const MAX_FILE_REQUESTS = 40;
 const MAX_RANGES_PER_FILE = 30;
@@ -245,34 +245,6 @@ function normalizeRequests(args: Record<string, unknown>): {
   return { ok: true, requests };
 }
 
-function extractSymbolBaseName(rawName: string): string {
-  // Strip Go receiver prefix like `(r *Router) Serve(...)`
-  const withoutReceiver = rawName.replace(/^\([^)]*\)\s+/, '');
-  // Strip trailing parameter signature `(a, b)` or `(...)` and generic `<T>`
-  const parenIdx = withoutReceiver.indexOf('(');
-  const noParams = parenIdx > 0 ? withoutReceiver.slice(0, parenIdx) : withoutReceiver;
-  const genericIdx = noParams.indexOf('<');
-  const noGenerics = genericIdx > 0 ? noParams.slice(0, genericIdx) : noParams;
-  return noGenerics.trim();
-}
-
-function indexOutlineSymbols(entries: OutlineEntry[]): IndexedSymbol[] {
-  const stack: Array<{ depth: number; name: string }> = [];
-  const indexed: IndexedSymbol[] = [];
-
-  for (const entry of entries) {
-    while (stack.length > 0 && stack[stack.length - 1]!.depth >= entry.depth) {
-      stack.pop();
-    }
-    const baseName = extractSymbolBaseName(entry.name);
-    const parent = stack[stack.length - 1];
-    const qualifiedName = parent ? `${parent.name}.${baseName}` : baseName;
-    indexed.push({ entry, baseName, qualifiedName });
-    stack.push({ depth: entry.depth, name: baseName });
-  }
-  return indexed;
-}
-
 function editDistance(a: string, b: string): number {
   const m = a.length;
   const n = b.length;
@@ -304,7 +276,17 @@ function findClosestSymbols(query: string, indexed: IndexedSymbol[], limit = 3):
     return { sym, score };
   });
   scored.sort((a, b) => b.score - a.score || a.sym.entry.startLine - b.sym.entry.startLine);
-  return scored.filter((s) => s.score >= 0.25).slice(0, limit).map((s) => s.sym);
+  const unique: IndexedSymbol[] = [];
+  const seen = new Set<string>();
+  for (const item of scored) {
+    if (item.score < 0.25) break;
+    const key = `${item.sym.qualifiedName}:${item.sym.entry.startLine}-${item.sym.entry.endLine}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(item.sym);
+    if (unique.length >= limit) break;
+  }
+  return unique;
 }
 
 function formatRangeBlock(
@@ -506,7 +488,7 @@ function resolveSymbolBlock(
 ): ReadBlock {
   const matches = indexed.filter((s) => s.baseName === query || s.qualifiedName === query);
 
-  if (matches.length === 1) {
+  if (matches.length === 1 && matches[0]!.entry.kind !== 'ambiguous') {
     const hit = matches[0]!;
     return formatRangeBlock(
       relPath,
@@ -515,6 +497,13 @@ function resolveSymbolBlock(
       hit.entry.endLine,
       `${hit.entry.kind} ${hit.qualifiedName}`,
     );
+  }
+
+  if (matches.length === 1) {
+    const hit = matches[0]!;
+    return {
+      text: `=== ${relPath} (symbol: ${query}) ===\n[ambiguous symbol "${query}": shares line ${hit.entry.startLine} with another definition (${hit.entry.kind} ${hit.qualifiedName} [${hit.entry.startLine}-${hit.entry.endLine}]); specify explicit ranges]`,
+    };
   }
 
   if (matches.length > 1) {
@@ -663,7 +652,7 @@ export const readRangesTool: McpToolDefinition = {
 
       if (req.symbols.length > 0) {
         const parsedOutline = parseFileOutline(absPath, text, lines);
-        const indexed = indexOutlineSymbols(parsedOutline.entries);
+        const indexed = indexOutlineEntries(parsedOutline.entries);
         for (const sym of req.symbols) {
           blocks.push(resolveSymbolBlock(relPath, parsedOutline.lang, lines, indexed, sym));
         }

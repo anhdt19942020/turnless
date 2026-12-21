@@ -18,6 +18,55 @@ export interface ParsedOutline {
   entries: OutlineEntry[];
 }
 
+export interface IndexedOutlineSymbol {
+  entry: OutlineEntry;
+  baseName: string;
+  qualifiedName: string;
+}
+
+export function extractOutlineBaseName(rawName: string): string {
+  // Strip Go receiver prefix like `(r *Router) Serve(...)`
+  const withoutReceiver = rawName.replace(/^\([^)]*\)\s+/, '');
+  // Strip trailing parameter signature `(a, b)` or `(...)` and generic `<T>`
+  const parenIdx = withoutReceiver.indexOf('(');
+  const noParams = parenIdx > 0 ? withoutReceiver.slice(0, parenIdx) : withoutReceiver;
+  const genericIdx = noParams.indexOf('<');
+  const noGenerics = genericIdx > 0 ? noParams.slice(0, genericIdx) : noParams;
+  return noGenerics.trim();
+}
+
+/**
+ * Qualify every outline entry (including internal `anonymous`/`ambiguous` barriers) with its
+ * parent scope chain so `batch_search` and `batch_read` share one naming rule.
+ */
+export function qualifyOutlineEntries(entries: OutlineEntry[]): IndexedOutlineSymbol[] {
+  const stack: Array<{ depth: number; name: string }> = [];
+  const qualified: IndexedOutlineSymbol[] = [];
+
+  for (const entry of entries) {
+    while (stack.length > 0 && stack[stack.length - 1]!.depth >= entry.depth) {
+      stack.pop();
+    }
+    const parent = stack[stack.length - 1];
+    if (entry.kind === 'anonymous' || (entry.kind === 'ambiguous' && !entry.name)) {
+      qualified.push({ entry, baseName: '', qualifiedName: '' });
+      stack.push({ depth: entry.depth, name: parent?.name ?? '' });
+      continue;
+    }
+    const baseName = extractOutlineBaseName(entry.name);
+    const qualifiedName = parent?.name ? `${parent.name}.${baseName}` : baseName;
+    qualified.push({ entry, baseName, qualifiedName });
+    stack.push({ depth: entry.depth, name: qualifiedName });
+  }
+  return qualified;
+}
+
+export function indexOutlineEntries(entries: OutlineEntry[]): IndexedOutlineSymbol[] {
+  return qualifyOutlineEntries(entries).filter(
+    (item) => item.entry.kind !== 'anonymous' && !(item.entry.kind === 'ambiguous' && !item.baseName),
+  );
+}
+
 const MAX_PATHS = 40;
 const MAX_OUTLINE_FILE_BYTES = 4 * 1024 * 1024;
 
@@ -29,7 +78,831 @@ interface BraceScanOptions {
   startCol?: number;
 }
 
-const TYPE_PREFIX_TOKENS = new Set([':', '|', '&', '<', ',', '[', '?']);
+const TYPE_PREFIX_TOKENS = new Set([':', '|', '&', '<', ',', '[', '(', '?']);
+const CONTROL_FLOW_KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'throw', 'new', 'super', 'with']);
+const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'switch', 'catch', 'with']);
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'yield', 'await', 'else', 'do',
+  'typeof', 'void', 'delete', 'in', 'instanceof', 'of', 'new',
+]);
+const RETURN_TYPE_PREFIX_KEYWORDS = new Set([
+  'is', 'asserts', 'readonly', 'keyof', 'typeof', 'infer', 'extends', 'new', 'unique',
+]);
+const MAX_ARROW_HEADER_LINES = 64;
+
+const TS_FUNCTION_HEADER_RE = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\b\s*(\*?)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(/;
+const TS_METHOD_HEADER_RE = /^(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*(\*?)\s*([A-Za-z_$#][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(/;
+const TS_CLASS_FIELD_RE = /^(?:(?:public|private|protected|static|readonly|override|declare|accessor)\s+)*([A-Za-z_$#][A-Za-z0-9_$]*)(?:\s*[?!])?(?=\s*[:=])/;
+const TS_CONTINUATION_TAIL_KEYWORDS = new Set(['else', 'catch', 'finally', 'while']);
+
+interface TsJsBlockScanOptions {
+  expectParenHeader?: boolean;
+  isArrowFunction?: boolean;
+  stopAtExpressionBoundary?: boolean;
+  startCol?: number;
+}
+
+interface TsJsBlockScanResult {
+  endLine: number;
+  endCol: number;
+  bodyOpenLine: number;
+  bodyOpenCol: number;
+  arrowLine: number;
+}
+
+function lineRequiresContinuation(maskedLine: string, nextMaskedLine: string): boolean {
+  const continuesTail =
+    /(?:(?<![+-])[+\-]|[*/%&|^=<>.,:([{?]|\b(?:in|instanceof|as|satisfies))\s*$/.test(maskedLine)
+    && !/(?:\+\+|--)\s*$/.test(maskedLine);
+  const continuesNext =
+    nextMaskedLine.length > 0
+    && /^(?:(?![+-]{2})[+\-]|[*/%&|^=<>.,:]|\?\.)/.test(nextMaskedLine);
+  return continuesTail || continuesNext;
+}
+
+function findBalancedClose(text: string, openIdx: number, openCh: string, closeCh: string): number {
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i]!;
+    if (openCh === '<' && ch === '=' && text[i + 1] === '>') {
+      i++;
+      continue;
+    }
+    if (ch === openCh) {
+      depth++;
+    } else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function parseArrowHeader(maskedHeader: string): { isArrow: boolean; hasParenHeader: boolean } {
+  let header = maskedHeader.trimStart().replace(/^async\b\s*/, '');
+  if (header.startsWith('<')) {
+    const genericEnd = findBalancedClose(header, 0, '<', '>');
+    if (genericEnd < 0) return { isArrow: false, hasParenHeader: false };
+    header = header.slice(genericEnd + 1).trimStart();
+  }
+  if (!header.startsWith('(')) {
+    return { isArrow: /^[A-Za-z_$][\w$]*\s*=>/.test(header), hasParenHeader: false };
+  }
+  const parenEnd = findBalancedClose(header, 0, '(', ')');
+  if (parenEnd < 0) return { isArrow: false, hasParenHeader: false };
+  const suffix = header.slice(parenEnd + 1).trimStart();
+  if (suffix.startsWith('=>')) return { isArrow: true, hasParenHeader: true };
+  if (!suffix.startsWith(':')) return { isArrow: false, hasParenHeader: false };
+
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let angleDepth = 0;
+  for (let i = 1; i < suffix.length; i++) {
+    const ch = suffix[i]!;
+    const next = suffix[i + 1] ?? '';
+    const prev = suffix[i - 1] ?? '';
+    if (ch === '=' && next === '>') {
+      if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0 && angleDepth === 0) {
+        return { isArrow: true, hasParenHeader: true };
+      }
+      i++;
+      continue;
+    }
+    if (ch === '(') parenDepth++;
+    else if (ch === ')' && parenDepth > 0) parenDepth--;
+    else if (ch === '{') braceDepth++;
+    else if (ch === '}' && braceDepth > 0) braceDepth--;
+    else if (ch === '[') bracketDepth++;
+    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+    else if (ch === '<') angleDepth++;
+    else if (ch === '>' && angleDepth > 0) angleDepth--;
+    else if (
+      parenDepth === 0 && braceDepth === 0 && bracketDepth === 0 && angleDepth === 0
+      && (ch === ';' || (ch === '=' && next !== '=' && prev !== '!' && prev !== '<' && prev !== '>' && prev !== '='))
+    ) {
+      return { isArrow: false, hasParenHeader: false };
+    }
+  }
+  return { isArrow: false, hasParenHeader: false };
+}
+
+function collectArrowHeaderText(codeLines: string[], startIdx: number, rhsTrimmed: string): string {
+  if (!/^(?:async\b|[<(]|[A-Za-z_$][\w$]*\s*(?:=>|$))/.test(rhsTrimmed)) {
+    return rhsTrimmed;
+  }
+  const chunks = [rhsTrimmed];
+  const limit = Math.min(codeLines.length, startIdx + MAX_ARROW_HEADER_LINES);
+  for (let j = startIdx + 1; j < limit; j++) {
+    const joined = chunks.join('\n');
+    const quick = parseArrowHeader(joined);
+    if (quick.isArrow) return joined;
+    const nextLine = codeLines[j]!;
+    if (!nextLine.trim()) {
+      chunks.push('');
+      continue;
+    }
+    chunks.push(nextLine);
+    // Stop early once we have closed top-level parens and hit a line with `=>` or `;`.
+    const candidate = chunks.join('\n');
+    if (parseArrowHeader(candidate).isArrow) return candidate;
+  }
+  return chunks.join('\n');
+}
+
+/**
+ * Single cross-line TS/JS lexical pass that masks comment, string, template-text, and regex
+ * contents to spaces while preserving exact 1:1 line/column offsets, literal delimiters,
+ * and `${...}` template interpolation code.
+ */
+function maskTsJsLines(lines: string[]): string[] {
+  let blockComment = false;
+  let quote: '"' | "'" | '`' | null = null;
+  const templateBraceStack: number[] = [];
+  let canEndExpression = false;
+  let lastWord = '';
+  let lastWordAfterDot = false;
+  let lastNonSpaceWasDot = false;
+  const parenControlStack: boolean[] = [];
+
+  return lines.map((line) => {
+    let masked = '';
+    let regex = false;
+    let regexClass = false;
+    let endedWithEscape = false;
+
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i]!;
+      const next = line[i + 1] ?? '';
+
+      if (blockComment) {
+        masked += ' ';
+        if (ch === '*' && next === '/') {
+          masked += ' ';
+          i++;
+          blockComment = false;
+        }
+        continue;
+      }
+
+      if (regex) {
+        if (ch === '\\') {
+          masked += ' ';
+          if (i + 1 < line.length) {
+            masked += ' ';
+            i++;
+          }
+          continue;
+        }
+        if (ch === '[') {
+          regexClass = true;
+          masked += ' ';
+          continue;
+        }
+        if (ch === ']') {
+          regexClass = false;
+          masked += ' ';
+          continue;
+        }
+        if (ch === '/' && !regexClass) {
+          regex = false;
+          masked += '\'';
+          canEndExpression = true;
+          lastWord = '';
+          lastWordAfterDot = false;
+          lastNonSpaceWasDot = false;
+          continue;
+        }
+        masked += ' ';
+        continue;
+      }
+
+      if (quote) {
+        if (ch === '\\') {
+          masked += ' ';
+          if (i + 1 < line.length) {
+            masked += ' ';
+            i++;
+          } else {
+            endedWithEscape = true;
+          }
+          continue;
+        }
+        if (quote === '`' && ch === '$' && next === '{') {
+          masked += '${';
+          i++;
+          templateBraceStack.push(0);
+          quote = null;
+          canEndExpression = false;
+          lastWord = '';
+          lastWordAfterDot = false;
+          lastNonSpaceWasDot = false;
+          continue;
+        }
+        if (ch === quote) {
+          masked += quote;
+          quote = null;
+          canEndExpression = true;
+          lastWord = '';
+          lastWordAfterDot = false;
+          lastNonSpaceWasDot = false;
+          continue;
+        }
+        masked += ' ';
+        continue;
+      }
+
+      if (ch === '/' && next === '/') {
+        masked += ' '.repeat(line.length - i);
+        break;
+      }
+      if (ch === '/' && next === '*') {
+        masked += '  ';
+        i++;
+        blockComment = true;
+        continue;
+      }
+
+      if (templateBraceStack.length > 0) {
+        if (ch === '{') {
+          templateBraceStack[templateBraceStack.length - 1]!++;
+          masked += '{';
+          canEndExpression = false;
+          lastWord = '';
+          lastWordAfterDot = false;
+          lastNonSpaceWasDot = false;
+          continue;
+        }
+        if (ch === '}') {
+          const top = templateBraceStack[templateBraceStack.length - 1]!;
+          if (top === 0) {
+            templateBraceStack.pop();
+            quote = '`';
+            masked += '}';
+            continue;
+          }
+          templateBraceStack[templateBraceStack.length - 1] = top - 1;
+          masked += '}';
+          canEndExpression = false;
+          lastWord = '';
+          lastWordAfterDot = false;
+          lastNonSpaceWasDot = false;
+          continue;
+        }
+      }
+
+      if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+        masked += ch;
+        canEndExpression = true;
+        lastWord = '';
+        lastWordAfterDot = false;
+        lastNonSpaceWasDot = false;
+        continue;
+      }
+
+      if (ch === '/') {
+        if (!canEndExpression) {
+          regex = true;
+          regexClass = false;
+          masked += '\'';
+          canEndExpression = true;
+          lastWord = '';
+          lastWordAfterDot = false;
+          lastNonSpaceWasDot = false;
+          continue;
+        }
+        masked += '/';
+        canEndExpression = false;
+        lastWord = '';
+        lastWordAfterDot = false;
+        lastNonSpaceWasDot = false;
+        continue;
+      }
+
+      if (/[A-Za-z_$]/.test(ch)) {
+        let end = i + 1;
+        while (end < line.length && /[A-Za-z0-9_$]/.test(line[end]!)) end++;
+        const word = line.slice(i, end);
+        masked += word;
+        lastWordAfterDot = lastNonSpaceWasDot;
+        lastWord = word;
+        lastNonSpaceWasDot = false;
+        canEndExpression = lastWordAfterDot || !REGEX_PREFIX_KEYWORDS.has(word);
+        i = end - 1;
+        continue;
+      }
+
+      if (/[0-9]/.test(ch)) {
+        masked += ch;
+        canEndExpression = true;
+        lastWord = '';
+        lastWordAfterDot = false;
+        lastNonSpaceWasDot = false;
+        continue;
+      }
+
+      if ((ch === '+' || ch === '-') && next === ch) {
+        masked += ch + next;
+        i++;
+        lastWord = '';
+        lastWordAfterDot = false;
+        lastNonSpaceWasDot = false;
+        continue;
+      }
+
+      if (ch === '(') {
+        parenControlStack.push(!lastWordAfterDot && CONTROL_HEADER_KEYWORDS.has(lastWord));
+        masked += '(';
+        canEndExpression = false;
+        lastWord = '';
+        lastWordAfterDot = false;
+        lastNonSpaceWasDot = false;
+        continue;
+      }
+
+      if (ch === ')') {
+        const wasControl = parenControlStack.pop() ?? false;
+        masked += ')';
+        canEndExpression = !wasControl;
+        lastWord = '';
+        lastWordAfterDot = false;
+        lastNonSpaceWasDot = false;
+        continue;
+      }
+
+      if (ch === ']') {
+        masked += ']';
+        canEndExpression = true;
+        lastWord = '';
+        lastWordAfterDot = false;
+        lastNonSpaceWasDot = false;
+        continue;
+      }
+
+      if (ch === '}') {
+        masked += '}';
+        canEndExpression = false;
+        lastWord = '';
+        lastWordAfterDot = false;
+        lastNonSpaceWasDot = false;
+        continue;
+      }
+
+      if (ch === '!') {
+        masked += '!';
+        if (next === '=') canEndExpression = false;
+        lastWord = '';
+        lastWordAfterDot = false;
+        lastNonSpaceWasDot = false;
+        continue;
+      }
+
+      if (ch === '.') {
+        masked += '.';
+        canEndExpression = false;
+        lastWord = '';
+        lastWordAfterDot = false;
+        lastNonSpaceWasDot = true;
+        continue;
+      }
+
+      masked += ch;
+      if (!/\s/.test(ch)) {
+        canEndExpression = false;
+        lastWord = '';
+        lastWordAfterDot = false;
+        lastNonSpaceWasDot = false;
+      }
+    }
+
+    if ((quote === '"' || quote === "'") && !endedWithEscape) {
+      quote = null;
+    }
+    return masked;
+  });
+}
+
+function findTsJsBlockEnd(
+  codeLines: string[],
+  startIdx: number,
+  opts: TsJsBlockScanOptions = {},
+): TsJsBlockScanResult {
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let typeBraceDepth = 0;
+  let seenOpenBrace = false;
+  let seenParamOpen = false;
+  let seenParamClose = !opts.expectParenHeader;
+  let inReturnType = false;
+  let seenArrow = !opts.isArrowFunction;
+  let lastToken = '';
+  let lastWord = '';
+  let bodyOpenLine = startIdx + 1;
+  let bodyOpenCol = -1;
+  let arrowLine = startIdx + 1;
+
+  for (let i = startIdx; i < codeLines.length; i++) {
+    const line = codeLines[i]!;
+    const initialCol = i === startIdx ? (opts.startCol ?? 0) : 0;
+
+    for (let c = initialCol; c < line.length; c++) {
+      const ch = line[c]!;
+      const next = line[c + 1] ?? '';
+
+      if (/\s/.test(ch)) continue;
+
+      if (typeBraceDepth > 0) {
+        if (ch === '{') {
+          typeBraceDepth++;
+        } else if (ch === '}') {
+          typeBraceDepth--;
+          if (typeBraceDepth === 0) {
+            lastToken = '}';
+            lastWord = '';
+          }
+        }
+        continue;
+      }
+
+      if (ch === '=' && next === '>') {
+        if (opts.isArrowFunction && !seenArrow && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+          seenArrow = true;
+          inReturnType = false;
+          arrowLine = i + 1;
+        }
+        lastToken = '=>';
+        lastWord = '';
+        c++;
+        continue;
+      }
+
+      if (ch === '(') {
+        if (opts.expectParenHeader && !seenParamClose && parenDepth === 0 && bracketDepth === 0) {
+          seenParamOpen = true;
+        }
+        parenDepth++;
+        lastToken = '(';
+        lastWord = '';
+        continue;
+      }
+      if (ch === ')') {
+        if (parenDepth === 0) {
+          if (opts.stopAtExpressionBoundary && !seenOpenBrace && braceDepth === 0 && bracketDepth === 0) {
+            return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine };
+          }
+          lastToken = ')';
+          lastWord = '';
+          continue;
+        }
+        parenDepth--;
+        if (opts.expectParenHeader && seenParamOpen && !seenParamClose && parenDepth === 0 && bracketDepth === 0) {
+          seenParamClose = true;
+        }
+        lastToken = ')';
+        lastWord = '';
+        continue;
+      }
+
+      if (ch === '[') {
+        bracketDepth++;
+        lastToken = '[';
+        lastWord = '';
+        continue;
+      }
+      if (ch === ']') {
+        if (bracketDepth === 0) {
+          if (opts.stopAtExpressionBoundary && !seenOpenBrace && braceDepth === 0 && parenDepth === 0) {
+            return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine };
+          }
+          lastToken = ']';
+          lastWord = '';
+          continue;
+        }
+        bracketDepth--;
+        lastToken = ']';
+        lastWord = '';
+        continue;
+      }
+
+      if (ch === ',' && opts.stopAtExpressionBoundary && !seenOpenBrace && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine };
+      }
+
+      if (ch === ':' && opts.expectParenHeader && seenParamClose && !seenOpenBrace && parenDepth === 0 && bracketDepth === 0) {
+        inReturnType = true;
+        lastToken = ':';
+        lastWord = '';
+        continue;
+      }
+
+      if (ch === '{') {
+        if (parenDepth > 0 || bracketDepth > 0 || (opts.expectParenHeader && !seenParamClose)) {
+          lastToken = '{';
+          lastWord = '';
+          continue;
+        }
+        if (opts.isArrowFunction && !seenArrow) {
+          typeBraceDepth = 1;
+          lastToken = '{';
+          lastWord = '';
+          continue;
+        }
+        if (
+          opts.expectParenHeader && !opts.isArrowFunction && !seenOpenBrace && inReturnType
+          && (TYPE_PREFIX_TOKENS.has(lastToken) || lastToken === '=>' || RETURN_TYPE_PREFIX_KEYWORDS.has(lastWord))
+        ) {
+          typeBraceDepth = 1;
+          lastToken = '{';
+          lastWord = '';
+          continue;
+        }
+        if (!seenOpenBrace) {
+          seenOpenBrace = true;
+          inReturnType = false;
+          bodyOpenLine = i + 1;
+          bodyOpenCol = c;
+        }
+        braceDepth++;
+        lastToken = '{';
+        lastWord = '';
+        continue;
+      }
+
+      if (ch === '}') {
+        if (parenDepth > 0 || bracketDepth > 0 || (opts.expectParenHeader && !seenParamClose)) {
+          lastToken = '}';
+          lastWord = '';
+          continue;
+        }
+        if (braceDepth === 0 && opts.stopAtExpressionBoundary && !seenOpenBrace) {
+          return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine };
+        }
+        if (braceDepth > 0) {
+          braceDepth--;
+          if (seenOpenBrace && braceDepth === 0) {
+            return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine };
+          }
+        }
+        lastToken = '}';
+        lastWord = '';
+        continue;
+      }
+
+      if (ch === ';' && !seenOpenBrace && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine };
+      }
+
+      if (/[A-Za-z_$]/.test(ch)) {
+        let end = c + 1;
+        while (end < line.length && /[A-Za-z0-9_$]/.test(line[end]!)) end++;
+        lastWord = line.slice(c, end);
+        lastToken = 'word';
+        c = end - 1;
+        continue;
+      }
+
+      lastToken = ch;
+      lastWord = '';
+    }
+
+    if (!seenOpenBrace && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0 && typeBraceDepth === 0) {
+      if ((opts.expectParenHeader && !seenParamClose) || (opts.isArrowFunction && !seenArrow)) {
+        continue;
+      }
+      const trimmed = line.trim();
+      const nextTrimmed = codeLines[i + 1]?.trim() ?? '';
+      if (opts.stopAtExpressionBoundary && /^[)\]},]/.test(nextTrimmed)) {
+        return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine };
+      }
+      const continues = lineRequiresContinuation(trimmed, nextTrimmed) || nextTrimmed.startsWith('{');
+      if (!continues && (i > startIdx || !trimmed.endsWith('{'))) {
+        return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine };
+      }
+    }
+  }
+
+  return {
+    endLine: codeLines.length,
+    endCol: (codeLines[codeLines.length - 1] ?? '').length,
+    bodyOpenLine,
+    bodyOpenCol,
+    arrowLine,
+  };
+}
+
+function extractBalancedParamSig(rawLine: string, maskedLine: string, openParenCol: number): string {
+  if (openParenCol < 0 || maskedLine[openParenCol] !== '(') return '(...)';
+  const closeCol = findBalancedClose(maskedLine, openParenCol, '(', ')');
+  return closeCol >= 0 ? rawLine.slice(openParenCol, closeCol + 1) : '(...)';
+}
+
+function splitTopLevelLineSegments(maskedLine: string): string[] {
+  const segments: string[] = [];
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let segStart = 0;
+
+  for (let i = 0; i < maskedLine.length; i++) {
+    const ch = maskedLine[i]!;
+    if (ch === '(') parenDepth++;
+    else if (ch === ')' && parenDepth > 0) parenDepth--;
+    else if (ch === '[') bracketDepth++;
+    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+    else if (ch === '{') braceDepth++;
+    else if (ch === '}') {
+      if (braceDepth > 0) braceDepth--;
+      if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+        const rest = maskedLine.slice(i + 1).trimStart();
+        const nextWord = /^([A-Za-z_$][\w$]*)/.exec(rest)?.[1] ?? '';
+        if (rest && !/^[;,)\]?:.]/.test(rest) && !TS_CONTINUATION_TAIL_KEYWORDS.has(nextWord)) {
+          const piece = maskedLine.slice(segStart, i + 1).trim();
+          if (piece) segments.push(piece);
+          segStart = i + 1;
+        }
+      }
+    } else if (ch === ';' && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      const piece = maskedLine.slice(segStart, i + 1).trim();
+      if (piece) segments.push(piece);
+      segStart = i + 1;
+    }
+  }
+  const tail = maskedLine.slice(segStart).trim();
+  if (tail) segments.push(tail);
+  return segments;
+}
+
+function extractDeclaredNameInSegment(segment: string, parentKind?: string): string | null {
+  const fn = TS_FUNCTION_HEADER_RE.exec(segment);
+  if (fn) return fn[2]!;
+
+  const varMatch = /^(?:export\s+(?:default\s+)?)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(segment);
+  if (varMatch) {
+    const afterName = segment.slice(varMatch[0].length);
+    const eqIdx = findTopLevelAssignmentIndex(afterName);
+    if (eqIdx !== -1) {
+      const rhs = afterName.slice(eqIdx + 1).trimStart();
+      if (parseArrowHeader(rhs).isArrow || /^(?:async\s+)?function\b/.test(rhs)) {
+        return varMatch[1]!;
+      }
+    }
+  }
+
+  if (parentKind === 'class') {
+    const method = TS_METHOD_HEADER_RE.exec(segment);
+    if (method && !CONTROL_FLOW_KEYWORDS.has(method[2]!)) return method[2]!;
+    const field = TS_CLASS_FIELD_RE.exec(segment);
+    if (field) {
+      const afterName = segment.slice(field[0].length);
+      const eqIdx = findTopLevelAssignmentIndex(afterName);
+      if (eqIdx !== -1) {
+        const rhs = afterName.slice(eqIdx + 1).trimStart();
+        if (parseArrowHeader(rhs).isArrow || /^(?:async\s+)?function\b/.test(rhs)) {
+          return field[1]!;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function isTypePositionArrow(maskedLine: string, arrowCol: number): boolean {
+  let i = arrowCol - 1;
+  while (i >= 0 && /\s/.test(maskedLine[i]!)) i--;
+  if (i < 0) return false;
+
+  // Locate the start of the arrow parameter list (either `(...)` or a single identifier).
+  let paramStart = i;
+  if (maskedLine[i] === ')') {
+    let depth = 0;
+    for (let j = i; j >= 0; j--) {
+      if (maskedLine[j] === ')') depth++;
+      else if (maskedLine[j] === '(') {
+        depth--;
+        if (depth === 0) {
+          paramStart = j;
+          break;
+        }
+      }
+    }
+  } else {
+    while (paramStart > 0 && /[A-Za-z0-9_$]/.test(maskedLine[paramStart - 1]!)) paramStart--;
+  }
+
+  // Peel outer grouping parens around a type like `((x: string) => void) | undefined`.
+  let prefixEnd = paramStart;
+  while (prefixEnd > 0) {
+    let k = prefixEnd - 1;
+    while (k >= 0 && /\s/.test(maskedLine[k]!)) k--;
+    if (k >= 0 && maskedLine[k] === '(') {
+      prefixEnd = k;
+      continue;
+    }
+    break;
+  }
+
+  const before = maskedLine.slice(0, prefixEnd).trimEnd();
+  if (/\b(?:as|satisfies|type|interface)\s*$/.test(before)) return true;
+
+  // Check whether `arrowCol` sits inside an unclosed generic `<...>` argument list.
+  let angleDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  for (let k = 0; k < arrowCol; k++) {
+    const ch = maskedLine[k]!;
+    const next = maskedLine[k + 1] ?? '';
+    if (ch === '=' && next === '>') {
+      k++;
+      continue;
+    }
+    if (ch === '(') parenDepth++;
+    else if (ch === ')' && parenDepth > 0) parenDepth--;
+    else if (ch === '{') braceDepth++;
+    else if (ch === '}' && braceDepth > 0) braceDepth--;
+    else if (ch === '<' && next !== '=' && next !== '<') {
+      const prevNonSpace = maskedLine.slice(0, k).trimEnd();
+      if (/[A-Za-z0-9_$)\]]$/.test(prevNonSpace)) angleDepth++;
+    } else if (ch === '>' && angleDepth > 0) {
+      angleDepth--;
+    }
+  }
+  return angleDepth > 0 && braceDepth === 0;
+}
+
+function hasRuntimeCallbackInSlice(maskedLine: string, startCol: number): boolean {
+  let pos = startCol;
+  while (pos < maskedLine.length) {
+    const arrowIdx = maskedLine.indexOf('=>', pos);
+    const fnMatch = /\bfunction(?:\s+[A-Za-z_$][\w$]*)?\s*\(/.exec(maskedLine.slice(pos));
+    const fnIdx = fnMatch ? pos + fnMatch.index : -1;
+    if (arrowIdx === -1 && fnIdx === -1) return false;
+    if (fnIdx !== -1 && (arrowIdx === -1 || fnIdx < arrowIdx)) return true;
+    if (!isTypePositionArrow(maskedLine, arrowIdx)) return true;
+    pos = arrowIdx + 2;
+  }
+  return false;
+}
+
+function emitSameLineBodyAmbiguities(
+  maskedLine: string,
+  bodyOpenCol: number,
+  outerName: string,
+  lineNum: number,
+  depth: number,
+  entries: OutlineEntry[],
+): void {
+  entries.push({ kind: 'ambiguous', name: outerName, startLine: lineNum, endLine: lineNum, depth });
+  const closeCol = findBalancedClose(maskedLine, bodyOpenCol, '{', '}');
+  const inner = maskedLine.slice(bodyOpenCol + 1, closeCol > bodyOpenCol ? closeCol : undefined);
+  for (const segment of splitTopLevelLineSegments(inner)) {
+    const nested = extractDeclaredNameInSegment(segment);
+    if (nested) {
+      entries.push({ kind: 'ambiguous', name: nested, startLine: lineNum, endLine: lineNum, depth: depth + 1 });
+    }
+  }
+}
+
+function scanRuntimeCallbacksOnLine(
+  codeLines: string[],
+  lineIdx: number,
+  startCol: number,
+  depth: number,
+  entries: OutlineEntry[],
+  containerEndStack: Array<{ endLine: number; kind: string }>,
+): void {
+  const maskedLine = codeLines[lineIdx]!;
+  const lineNum = lineIdx + 1;
+  let searchCol = startCol;
+
+  while (searchCol < maskedLine.length) {
+    const arrowIdx = maskedLine.indexOf('=>', searchCol);
+    const fnMatch = /\bfunction(?:\s+[A-Za-z_$][\w$]*)?\s*\(/.exec(maskedLine.slice(searchCol));
+    const fnIdx = fnMatch ? searchCol + fnMatch.index : -1;
+    if (arrowIdx === -1 && fnIdx === -1) return;
+
+    const useArrow = arrowIdx !== -1 && (fnIdx === -1 || arrowIdx < fnIdx);
+    if (useArrow && isTypePositionArrow(maskedLine, arrowIdx)) {
+      searchCol = arrowIdx + 2;
+      continue;
+    }
+
+    const scanStart = useArrow ? arrowIdx + 2 : fnIdx;
+    const block = findTsJsBlockEnd(codeLines, lineIdx, {
+      startCol: scanStart,
+      expectParenHeader: !useArrow,
+      stopAtExpressionBoundary: useArrow,
+    });
+    entries.push({ kind: 'anonymous', name: '', startLine: lineNum, endLine: block.endLine, depth });
+    if (block.endLine > lineNum) {
+      containerEndStack.push({ endLine: block.endLine, kind: 'anonymous' });
+      return;
+    }
+    searchCol = Math.max(scanStart + 1, block.endCol + 1);
+  }
+}
 
 /**
  * Locate the top-level assignment `=` in a TS/JS declaration suffix, skipping type
@@ -91,7 +964,7 @@ function findTopLevelAssignmentIndex(text: string): number {
 
 /**
  * Find the 1-based ending line of a brace-delimited or semicolon-terminated declaration
- * starting at 0-based `startIdx`.
+ * starting at 0-based `startIdx` (used for Go, Rust, Java, C#, PHP, and CSS).
  */
 function findBraceBlockEnd(lines: string[], startIdx: number, opts: BraceScanOptions = {}): number {
   let braceDepth = 0;
@@ -235,28 +1108,14 @@ function findBraceBlockEnd(lines: string[], startIdx: number, opts: BraceScanOpt
       }
     }
 
-    // Handle single-line TS/JS declarations without braces or semicolons (ASI).
     if (!seenOpenBrace && braceDepth === 0 && parenDepth === 0 && typeBraceDepth === 0 && !inBlockComment && !quote) {
       if (opts.expectParenHeader && !seenParamClose) {
         continue;
       }
       const trimmed = line.trim();
       const nextLine = lines[i + 1]?.trim() ?? '';
-      const continues =
-        trimmed.endsWith('=') ||
-        trimmed.endsWith('|') ||
-        trimmed.endsWith('&') ||
-        trimmed.endsWith(',') ||
-        trimmed.endsWith('(') ||
-        trimmed.endsWith(':') ||
-        trimmed.endsWith('=>') ||
-        nextLine.startsWith('|') ||
-        nextLine.startsWith('&') ||
-        nextLine.startsWith('{');
-      if (!continues && i > startIdx) {
-        return i + 1;
-      }
-      if (!continues && i === startIdx && !trimmed.endsWith('{')) {
+      const continues = lineRequiresContinuation(trimmed, nextLine) || nextLine.startsWith('{');
+      if (!continues && (i > startIdx || !trimmed.endsWith('{'))) {
         return i + 1;
       }
     }
@@ -267,150 +1126,345 @@ function findBraceBlockEnd(lines: string[], startIdx: number, opts: BraceScanOpt
 
 function parseTsJsOutline(lines: string[]): OutlineEntry[] {
   const entries: OutlineEntry[] = [];
-  const containerEndStack: number[] = [];
+  const containerEndStack: Array<{ endLine: number; kind: string }> = [];
+  const codeLines = maskTsJsLines(lines);
 
   let i = 0;
   while (i < lines.length) {
     const lineNum = i + 1;
-    while (containerEndStack.length > 0 && lineNum > containerEndStack[containerEndStack.length - 1]!) {
-      containerEndStack.pop();
+    for (let s = containerEndStack.length - 1; s >= 0; s--) {
+      if (lineNum > containerEndStack[s]!.endLine) {
+        containerEndStack.splice(s, 1);
+      }
     }
 
-    const line = lines[i]!;
+    const line = codeLines[i]!;
     const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*')) {
+    if (!trimmed) {
       i++;
       continue;
     }
 
     const depth = containerEndStack.length;
+    const parentKind = containerEndStack[depth - 1]?.kind;
 
-    if (depth === 0) {
-      const fnMatch = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*(\*?)\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*(\([^)]*\)|\()?/.exec(trimmed);
-      if (fnMatch) {
-        const endLine = findBraceBlockEnd(lines, i, { backtickStrings: true, expectParenHeader: true });
-        const paramSig = fnMatch[3] === '(' ? '(...)' : (fnMatch[3] ?? '()');
-        entries.push({
-          kind: 'function',
-          name: `${fnMatch[2]}${paramSig}`,
-          startLine: lineNum,
-          endLine,
-          depth: 0,
-        });
-        i = endLine;
-        continue;
-      }
-
-      const classMatch = /^(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
-      if (classMatch) {
-        const endLine = findBraceBlockEnd(lines, i, { backtickStrings: true });
-        entries.push({
-          kind: 'class',
-          name: classMatch[1]!,
-          startLine: lineNum,
-          endLine,
-          depth: 0,
-        });
-        containerEndStack.push(endLine);
+    // Detect multiple declarations sharing one line (or a new declaration sharing a line with a closing `}`).
+    const segments = splitTopLevelLineSegments(trimmed);
+    if (segments.length > 1) {
+      const closesPriorBlock = segments[0]!.startsWith('}');
+      const poppedContainer = closesPriorBlock && containerEndStack[depth - 1]?.endLine === lineNum;
+      const afterCloseParentKind = poppedContainer ? containerEndStack[depth - 2]?.kind : parentKind;
+      const declaredNames = segments
+        .map((segment, segIdx) => extractDeclaredNameInSegment(segment, segIdx > 0 ? afterCloseParentKind : parentKind))
+        .filter((name): name is string => name !== null);
+      if (declaredNames.length > 1 || (closesPriorBlock && declaredNames.length >= 1)) {
+        const entryDepth = poppedContainer ? Math.max(0, depth - 1) : depth;
+        for (const name of declaredNames) {
+          entries.push({ kind: 'ambiguous', name, startLine: lineNum, endLine: lineNum, depth: entryDepth });
+        }
         i++;
         continue;
       }
+    }
 
-      const ifaceMatch = /^(?:export\s+(?:default\s+)?)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
-      if (ifaceMatch) {
-        const endLine = findBraceBlockEnd(lines, i, { backtickStrings: true });
+    const fnMatch = TS_FUNCTION_HEADER_RE.exec(trimmed);
+    if (fnMatch) {
+      const block = findTsJsBlockEnd(codeLines, i, { expectParenHeader: true });
+      const openParenCol = line.indexOf('(', line.indexOf(fnMatch[2]!));
+      const paramSig = extractBalancedParamSig(lines[i]!, line, openParenCol);
+      const isSameLineWithCallback =
+        block.endLine === lineNum
+        && block.bodyOpenCol >= 0
+        && hasRuntimeCallbackInSlice(line, block.bodyOpenCol + 1);
+      if (isSameLineWithCallback) {
+        emitSameLineBodyAmbiguities(line, block.bodyOpenCol, fnMatch[2]!, lineNum, depth, entries);
+        i++;
+        continue;
+      }
+      entries.push({
+        kind: 'function',
+        name: `${fnMatch[2]}${paramSig}`,
+        startLine: lineNum,
+        endLine: block.endLine,
+        depth,
+      });
+      if (block.endLine > lineNum) {
+        containerEndStack.push({ endLine: block.endLine, kind: 'function' });
+        if (block.bodyOpenCol >= 0 && block.bodyOpenLine <= block.endLine) {
+          scanRuntimeCallbacksOnLine(
+            codeLines,
+            block.bodyOpenLine - 1,
+            block.bodyOpenCol + 1,
+            containerEndStack.length,
+            entries,
+            containerEndStack,
+          );
+          i = block.bodyOpenLine;
+        } else {
+          i = block.endLine;
+        }
+      } else {
+        i++;
+      }
+      continue;
+    }
+
+    const classMatch = /^(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
+    if (classMatch) {
+      const block = findTsJsBlockEnd(codeLines, i);
+      entries.push({
+        kind: 'class',
+        name: classMatch[1]!,
+        startLine: lineNum,
+        endLine: block.endLine,
+        depth,
+      });
+      if (block.endLine === lineNum && block.bodyOpenCol >= 0) {
+        const closeCol = findBalancedClose(line, block.bodyOpenCol, '{', '}');
+        if (closeCol > block.bodyOpenCol + 1) {
+          const innerSegments = splitTopLevelLineSegments(line.slice(block.bodyOpenCol + 1, closeCol));
+          const innerNames = innerSegments
+            .map((segment) => extractDeclaredNameInSegment(segment, 'class'))
+            .filter((name): name is string => name !== null);
+          if (innerNames.length > 1) {
+            for (const name of innerNames) {
+              entries.push({ kind: 'ambiguous', name, startLine: lineNum, endLine: lineNum, depth: depth + 1 });
+            }
+          }
+        }
+        i++;
+        continue;
+      }
+      containerEndStack.push({ endLine: block.endLine, kind: 'class' });
+      i = block.bodyOpenCol >= 0 ? block.bodyOpenLine : i + 1;
+      continue;
+    }
+
+    const ifaceMatch = /^(?:export\s+(?:default\s+)?)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
+    if (ifaceMatch) {
+      const block = findTsJsBlockEnd(codeLines, i);
+      if (depth === 0) {
         entries.push({
           kind: 'interface',
           name: ifaceMatch[1]!,
           startLine: lineNum,
-          endLine,
+          endLine: block.endLine,
           depth: 0,
         });
-        i = endLine;
-        continue;
       }
+      i = block.endLine;
+      continue;
+    }
 
-      const typeMatch = /^(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*=/.exec(trimmed);
-      if (typeMatch) {
-        const endLine = findBraceBlockEnd(lines, i, { backtickStrings: true });
+    const typeMatch = /^(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*=/.exec(trimmed);
+    if (typeMatch) {
+      const block = findTsJsBlockEnd(codeLines, i);
+      if (depth === 0) {
         entries.push({
           kind: 'type',
           name: typeMatch[1]!,
           startLine: lineNum,
-          endLine,
+          endLine: block.endLine,
           depth: 0,
         });
-        i = endLine;
-        continue;
       }
+      i = block.endLine;
+      continue;
+    }
 
+    if (depth === 0) {
       const enumMatch = /^(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
       if (enumMatch) {
-        const endLine = findBraceBlockEnd(lines, i, { backtickStrings: true });
+        const block = findTsJsBlockEnd(codeLines, i);
         entries.push({
           kind: 'enum',
           name: enumMatch[1]!,
           startLine: lineNum,
-          endLine,
+          endLine: block.endLine,
           depth: 0,
         });
-        i = endLine;
+        i = block.endLine;
+        continue;
+      }
+    }
+
+    let anonSearchStart = 0;
+    let skipAnonymous = false;
+    const constMatch = /^(?:export\s+(?:default\s+)?)?(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
+    if (constMatch) {
+      const afterName = trimmed.slice(constMatch[0].length);
+      const eqIdx = findTopLevelAssignmentIndex(afterName);
+      const rhsTrimmed = eqIdx !== -1 ? afterName.slice(eqIdx + 1).trim() : '';
+      const headerText = eqIdx !== -1 ? collectArrowHeaderText(codeLines, i, rhsTrimmed) : '';
+      const arrowHeader = eqIdx !== -1 ? parseArrowHeader(headerText) : { isArrow: false, hasParenHeader: false };
+      const isFnExpr = eqIdx !== -1 && /^(?:async\s+)?function\b/.test(rhsTrimmed);
+      const startCol = eqIdx !== -1
+        ? Math.max(0, line.indexOf(trimmed) + constMatch[0].length + eqIdx + 1)
+        : 0;
+
+      if (arrowHeader.isArrow || isFnExpr || (depth === 0 && trimmed.startsWith('export '))) {
+        const block = findTsJsBlockEnd(codeLines, i, {
+          expectParenHeader: arrowHeader.hasParenHeader || isFnExpr,
+          isArrowFunction: arrowHeader.isArrow,
+          startCol,
+        });
+        const isFunction = arrowHeader.isArrow || isFnExpr;
+        const isSameLineWithCallback =
+          isFunction
+          && block.endLine === lineNum
+          && block.bodyOpenCol >= 0
+          && hasRuntimeCallbackInSlice(line, block.bodyOpenCol + 1);
+        if (isSameLineWithCallback) {
+          emitSameLineBodyAmbiguities(line, block.bodyOpenCol, constMatch[2]!, lineNum, depth, entries);
+          i++;
+          continue;
+        }
+        entries.push({
+          kind: isFunction ? 'function' : constMatch[1]!,
+          name: constMatch[2]!,
+          startLine: lineNum,
+          endLine: block.endLine,
+          depth,
+        });
+        if (isFunction && block.endLine > lineNum) {
+          containerEndStack.push({ endLine: block.endLine, kind: 'function' });
+          if (block.bodyOpenCol >= 0) {
+            scanRuntimeCallbacksOnLine(
+              codeLines,
+              block.bodyOpenLine - 1,
+              block.bodyOpenCol + 1,
+              containerEndStack.length,
+              entries,
+              containerEndStack,
+            );
+            i = block.bodyOpenLine;
+          } else {
+            i = block.arrowLine;
+          }
+        } else {
+          i = block.endLine;
+        }
         continue;
       }
 
-      const constMatch = /^export\s+(?:default\s+)?(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
-      if (constMatch) {
-        const afterName = trimmed.slice(constMatch[0].length);
-        const eqIdx = findTopLevelAssignmentIndex(afterName);
-        const rhsTrimmed = eqIdx !== -1 ? afterName.slice(eqIdx + 1).trim() : '';
-        const isContainerLiteral = rhsTrimmed.startsWith('{') || rhsTrimmed.startsWith('[');
-        const looksLikeArrowHeader =
-          !isContainerLiteral
-          && /^(?:async\s*)?(?:\(|[A-Za-z_$][A-Za-z0-9_$]*\s*=>|<)/.test(rhsTrimmed);
-        const hasParenHeader = looksLikeArrowHeader && /^(?:async\s*)?(?:<[^>]*>\s*)?\(/.test(rhsTrimmed);
-        const rawLine = lines[i]!;
-        const startCol = eqIdx !== -1
-          ? Math.max(0, rawLine.indexOf(trimmed) + constMatch[0].length + eqIdx + 1)
-          : 0;
-        const endLine = findBraceBlockEnd(lines, i, {
-          backtickStrings: true,
-          expectParenHeader: hasParenHeader,
-          isArrowFunction: looksLikeArrowHeader,
-          startCol,
-        });
-        const isArrow = looksLikeArrowHeader
-          && (/=>/.test(rhsTrimmed) || (endLine > lineNum && /=>/.test(lines.slice(i, Math.min(i + 4, endLine)).join(' '))));
-        entries.push({
-          kind: isArrow ? 'function' : constMatch[1]!,
-          name: constMatch[2]!,
-          startLine: lineNum,
-          endLine,
-          depth: 0,
-        });
-        i = endLine;
+      if (eqIdx === -1) {
+        skipAnonymous = true;
+      } else {
+        anonSearchStart = startCol;
+      }
+    }
+
+    if (parentKind === 'class') {
+      if (/^static\s*\{/.test(trimmed)) {
+        const block = findTsJsBlockEnd(codeLines, i);
+        if (block.endLine > lineNum) {
+          containerEndStack.push({ endLine: block.endLine, kind: 'block' });
+          i = block.bodyOpenCol >= 0 ? block.bodyOpenLine : i + 1;
+        } else {
+          i++;
+        }
         continue;
       }
-    } else {
-      // Inside a class body: detect methods (including multi-line signatures) while skipping control-flow keywords.
-      const methodMatch = /^(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*(\*?)\s*([A-Za-z_$#][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*(\([^)]*\)|\()/.exec(trimmed);
+
+      const methodMatch = TS_METHOD_HEADER_RE.exec(trimmed);
       if (methodMatch) {
         const name = methodMatch[2]!;
-        if (!['if', 'for', 'while', 'switch', 'catch', 'return', 'throw', 'new', 'super'].includes(name)) {
-          const endLine = findBraceBlockEnd(lines, i, { backtickStrings: true, expectParenHeader: true });
-          const paramSig = methodMatch[3] === '(' ? '(...)' : methodMatch[3]!;
+        if (!CONTROL_FLOW_KEYWORDS.has(name)) {
+          const block = findTsJsBlockEnd(codeLines, i, { expectParenHeader: true });
+          const openParenCol = line.indexOf('(', line.indexOf(name));
+          const paramSig = extractBalancedParamSig(lines[i]!, line, openParenCol);
+          const isSameLineWithCallback =
+            block.endLine === lineNum
+            && block.bodyOpenCol >= 0
+            && hasRuntimeCallbackInSlice(line, block.bodyOpenCol + 1);
+          if (isSameLineWithCallback) {
+            emitSameLineBodyAmbiguities(line, block.bodyOpenCol, name, lineNum, depth, entries);
+            i++;
+            continue;
+          }
           entries.push({
             kind: 'method',
             name: `${name}${paramSig}`,
             startLine: lineNum,
-            endLine,
+            endLine: block.endLine,
             depth,
           });
-          i = endLine;
+          if (block.endLine > lineNum) {
+            containerEndStack.push({ endLine: block.endLine, kind: 'method' });
+            if (block.bodyOpenCol >= 0) {
+              scanRuntimeCallbacksOnLine(
+                codeLines,
+                block.bodyOpenLine - 1,
+                block.bodyOpenCol + 1,
+                containerEndStack.length,
+                entries,
+                containerEndStack,
+              );
+              i = block.bodyOpenLine;
+            } else {
+              i = block.endLine;
+            }
+          } else {
+            i++;
+          }
           continue;
         }
       }
+
+      const fieldMatch = TS_CLASS_FIELD_RE.exec(trimmed);
+      if (fieldMatch) {
+        const fieldName = fieldMatch[1]!;
+        const afterName = trimmed.slice(fieldMatch[0].length);
+        const eqIdx = findTopLevelAssignmentIndex(afterName);
+        if (eqIdx !== -1) {
+          const rhsTrimmed = afterName.slice(eqIdx + 1).trim();
+          const startCol = Math.max(0, line.indexOf(trimmed) + fieldMatch[0].length + eqIdx + 1);
+          const headerText = collectArrowHeaderText(codeLines, i, rhsTrimmed);
+          const arrowHeader = parseArrowHeader(headerText);
+          const isFnExpr = /^(?:async\s+)?function\b/.test(rhsTrimmed);
+          if (arrowHeader.isArrow || isFnExpr) {
+            const block = findTsJsBlockEnd(codeLines, i, {
+              expectParenHeader: arrowHeader.hasParenHeader || isFnExpr,
+              isArrowFunction: arrowHeader.isArrow,
+              startCol,
+            });
+            entries.push({
+              kind: 'method',
+              name: fieldName,
+              startLine: lineNum,
+              endLine: block.endLine,
+              depth,
+            });
+            if (block.endLine > lineNum) {
+              containerEndStack.push({ endLine: block.endLine, kind: 'method' });
+              i = block.bodyOpenCol >= 0 ? block.bodyOpenLine : block.arrowLine;
+            } else {
+              i = block.endLine;
+            }
+            continue;
+          }
+          const block = findTsJsBlockEnd(codeLines, i, { startCol });
+          if (block.endLine > lineNum) {
+            containerEndStack.push({ endLine: block.endLine, kind: 'field' });
+            scanRuntimeCallbacksOnLine(codeLines, i, startCol, containerEndStack.length, entries, containerEndStack);
+            i++;
+            continue;
+          }
+          scanRuntimeCallbacksOnLine(codeLines, i, startCol, depth, entries, containerEndStack);
+          i++;
+          continue;
+        }
+        skipAnonymous = true;
+      }
     }
 
+    if (
+      !skipAnonymous
+      && !/^(?:export\s+)?(?:type|interface|declare)\b/.test(trimmed)
+      && !/^[A-Za-z_$#][\w$]*\??\s*:\s*[^=]*=>[^=]*;$/.test(trimmed)
+    ) {
+      scanRuntimeCallbacksOnLine(codeLines, i, anonSearchStart, depth, entries, containerEndStack);
+    }
     i++;
   }
 
@@ -1166,13 +2220,19 @@ export const outlineTool: McpToolDefinition = {
         continue;
       }
 
-      if (entries.length === 0) {
+      const visibleEntries = entries.filter((e) => e.kind !== 'anonymous' && e.kind !== 'ambiguous');
+      if (visibleEntries.length === 0) {
         sections.push(`${header}\n(no symbols found)`);
         continue;
       }
 
-      const formatted = entries.map((e) => {
-        const pad = '  '.repeat(e.depth);
+      const visibleStack: OutlineEntry[] = [];
+      const formatted = visibleEntries.map((e) => {
+        while (visibleStack.length > 0 && visibleStack[visibleStack.length - 1]!.depth >= e.depth) {
+          visibleStack.pop();
+        }
+        const pad = '  '.repeat(visibleStack.length);
+        visibleStack.push(e);
         return `${pad}${e.kind} ${e.name} [${e.startLine}-${e.endLine}]`;
       });
       sections.push(`${header}\n${formatted.join('\n')}`);

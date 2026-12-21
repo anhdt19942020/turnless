@@ -16,6 +16,7 @@ let outsideDir = '';
 
 let batchSearchTool;
 let outlineTool;
+let parseFileOutline;
 let readRangesTool;
 
 function textOf(result) {
@@ -57,6 +58,7 @@ before(async () => {
 
   batchSearchTool = batchMod.batchSearchTool;
   outlineTool = outlineMod.outlineTool;
+  parseFileOutline = outlineMod.parseFileOutline;
   readRangesTool = readMod.readRangesTool;
 
   // Populate fixture workspace files
@@ -472,6 +474,351 @@ describe('batch_search tool', () => {
 });
 
 describe('batch_outline tool', () => {
+  it('ignores declarations and arrows in comments and literals without hiding real barriers', () => {
+    const lines = [
+      'function outer(value: number | null) { // function fake() {}',
+      '  const ratio = value! / 2;',
+      '  const marker = "=> function fake() {}";',
+      '  const pattern = /=> function fake\\(\\)/;',
+      '  /* => function fake() {}',
+      '     function anotherFake() {} */',
+      '  return ratio;',
+      '}',
+      'function next() {',
+      '  return 2;',
+      '}',
+      'function first() {} function second() {}',
+      '[1].map((x) => {',
+      '  return x;',
+      '});',
+    ];
+    const entries = parseFileOutline('lexical.ts', lines.join('\n'), lines).entries;
+    assert.deepEqual(entries.map(({ kind, name, startLine, endLine }) => [kind, name.replace(/\(.*/, ''), startLine, endLine]), [
+      ['function', 'outer', 1, 8],
+      ['function', 'next', 9, 11],
+      ['ambiguous', 'first', 12, 12],
+      ['ambiguous', 'second', 12, 12],
+      ['anonymous', '', 13, 15],
+    ]);
+  });
+  it('preserves postfix division boundaries and refuses shared-line symbols', async () => {
+    const lines = [
+      'function ratio(value: number) {',
+      '  const first = value++ / 2;',
+      '  const second = value-- / 2;',
+      '  return first + second;',
+      '}',
+      'function next() { return 2; }',
+      'const first = () => 1; const second = function () { return marker; };',
+      'function parse(value: string): string; function parse(value: number): number;',
+      'function parse(value: string | number) { return value; }',
+    ];
+    const text = lines.join('\n');
+    fs.writeFileSync(path.join(workspaceDir, 'src/postfix-overloads.ts'), text);
+    const entries = parseFileOutline('src/postfix-overloads.ts', text, lines).entries;
+    assert.ok(entries.some((entry) => entry.name.startsWith('ratio(') && entry.endLine === 5));
+    assert.ok(entries.some((entry) => entry.kind === 'ambiguous' && entry.startLine === 7));
+    const read = await readRangesTool.handler({ path: 'src/postfix-overloads.ts', symbols: ['ratio', 'parse'] }, workspaceDir);
+    assert.match(textOf(read), /postfix-overloads\.ts:1-5 .*function ratio/);
+    assert.match(textOf(read), /ambiguous symbol "parse": 3 matches/);
+    const search = await batchSearchTool.handler({ pattern: 'marker', path: 'src/postfix-overloads.ts', outputMode: 'symbols' }, workspaceDir);
+    assert.match(textOf(search), /postfix-overloads\.ts:7 \[unclassified\]/);
+  });
+
+  it('keeps division, arrow expressions and generic declarations within their actual ranges', async () => {
+    const lines = [
+      'function outer(value: number) {',
+      '  const one = value! / 2;',
+      '  const two = value!! / 2;',
+      '  const three = value!!! / 2;',
+      '  functionally();',
+      '  const pattern = /[}]/;',
+      '  return three;',
+      '}',
+      'const count = ([1].map(x => x).length);',
+      'const sum = () =>',
+      '  1 +',
+      '  2;',
+      'const logical = (x: boolean) =>',
+      '  x &&',
+      '  true;',
+      'function a<T>() {} function b<T>() { return marker; }',
+      'function next() {',
+      '  return 3;',
+      '}',
+    ];
+    const text = lines.join('\n');
+    fs.writeFileSync(path.join(workspaceDir, 'src/parser-regression.ts'), text);
+    const entries = parseFileOutline('src/parser-regression.ts', text, lines).entries;
+    const named = entries.filter((entry) => entry.kind === 'function');
+    assert.deepEqual(named.map(({ name, startLine, endLine }) => [name.replace(/\(.*/, ''), startLine, endLine]), [
+      ['outer', 1, 8],
+      ['sum', 10, 12],
+      ['logical', 13, 15],
+      ['next', 17, 19],
+    ]);
+    assert.ok(entries.some((entry) => entry.kind === 'ambiguous' && entry.startLine === 16));
+    const read = await readRangesTool.handler({ path: 'src/parser-regression.ts', symbols: ['outer', 'sum', 'next'] }, workspaceDir);
+    const output = textOf(read);
+    assert.match(output, /src\/parser-regression\.ts:1-8 .*function outer/);
+    assert.match(output, /src\/parser-regression\.ts:10-12 .*function sum/);
+    assert.match(output, /src\/parser-regression\.ts:17-19 .*function next/);
+    assert.match(output, /2;/);
+  });
+
+  it('keeps keyword properties, typed same-line arrows and comments within safe ranges', async () => {
+    const lines = [
+      'function ratio(obj: { return: number; throw: number }) {',
+      '  return obj.return / 2 + obj . throw / 2;',
+      '}',
+      'function next() { return 3; }',
+      'const a: () => number = () => 1; const b: () => number = () => marker;',
+      'export const first = 1',
+      '// comment',
+      'export const second = 2',
+      '/* another comment */',
+      'export const third = 3',
+    ];
+    const text = lines.join('\n');
+    fs.writeFileSync(path.join(workspaceDir, 'src/parser-boundaries.ts'), text);
+    const entries = parseFileOutline('src/parser-boundaries.ts', text, lines).entries;
+    assert.deepEqual(entries.map(({ kind, name, startLine, endLine }) => [kind, name.replace(/\(.*/, ''), startLine, endLine]), [
+      ['function', 'ratio', 1, 3],
+      ['function', 'next', 4, 4],
+      ['ambiguous', 'a', 5, 5],
+      ['ambiguous', 'b', 5, 5],
+      ['const', 'first', 6, 6],
+      ['const', 'second', 8, 8],
+      ['const', 'third', 10, 10],
+    ]);
+    const read = await readRangesTool.handler({ path: 'src/parser-boundaries.ts', symbols: ['ratio', 'first', 'second'] }, workspaceDir);
+    const output = textOf(read);
+    assert.match(output, /src\/parser-boundaries\.ts:1-3 .*function ratio/);
+    assert.match(output, /src\/parser-boundaries\.ts:6(?:-6)? .*const first/);
+    assert.match(output, /src\/parser-boundaries\.ts:8(?:-8)? .*const second/);
+    const search = await batchSearchTool.handler({ pattern: 'marker', path: 'src/parser-boundaries.ts', outputMode: 'symbols', sortBy: 'mtime' }, workspaceDir);
+    assert.match(textOf(search), /parser-boundaries\.ts:5 \[unclassified\]/);
+  });
+
+  it('isolates regex literals, nested scopes, overloads and unsafe same-line definitions', async () => {
+    const lines = [
+      'function outer(value: number): { ok: boolean } {',
+      '  const pattern = /^\\.\\//;',
+      '  const ratio = value / 2; // division',
+      '  const text = "} // not a comment";',
+      '  /* function fake() {',
+      '  } */',
+      '  function inner() {',
+      '    return pattern.test(text);',
+      '  }',
+      '  [1].map((x) => {',
+      '    return x + ratio;',
+      '  });',
+      '  return { ok: inner() };',
+      '}',
+      'function next() {',
+      '  return 2;',
+      '}',
+      'class Example {',
+      '  run(value: string): string;',
+      '  run(value: number): number;',
+      '  run(value: string | number): string | number {',
+      '    return value;',
+      '  }',
+      '}',
+      'function first() {} function second() {}',
+      'function withCallback() { return [1].map(x => x); }',
+    ];
+    const text = lines.join('\n');
+    fs.writeFileSync(path.join(workspaceDir, 'src/scopes.ts'), text);
+    const entries = parseFileOutline('src/scopes.ts', text, lines).entries;
+    assert.deepEqual(entries.map(({ kind, name, startLine, endLine, depth }) => [kind, name.replace(/\(.*/, ''), startLine, endLine, depth]), [
+      ['function', 'outer', 1, 14, 0],
+      ['function', 'inner', 7, 9, 1],
+      ['anonymous', '', 10, 12, 1],
+      ['function', 'next', 15, 17, 0],
+      ['class', 'Example', 18, 24, 0],
+      ['method', 'run', 19, 19, 1],
+      ['method', 'run', 20, 20, 1],
+      ['method', 'run', 21, 23, 1],
+      ['ambiguous', 'first', 25, 25, 0],
+      ['ambiguous', 'second', 25, 25, 0],
+      ['ambiguous', 'withCallback', 26, 26, 0],
+    ]);
+    const read = await readRangesTool.handler({ path: 'src/scopes.ts', symbols: ['outer.inner', 'next', 'Example.run'] }, workspaceDir);
+    const output = textOf(read);
+    assert.match(output, /src\/scopes\.ts:7-9 .*function outer\.inner/);
+    assert.match(output, /src\/scopes\.ts:15-17 .*function next/);
+    assert.match(output, /ambiguous symbol "Example\.run": 3 matches/);
+    assert.doesNotMatch(output, /function fake/);
+  });
+
+  it('ends the source search function before the next definition', () => {
+    const source = fs.readFileSync(path.join(repoRoot, 'src/tools/batch-search.ts'), 'utf8');
+    const lines = source.split(/\r?\n/);
+    const entries = parseFileOutline('src/tools/batch-search.ts', source, lines).entries;
+    const search = entries.find((entry) => entry.name.startsWith('tryRgSearch('));
+    const format = entries.find((entry) => entry.name.startsWith('formatRgContentLine('));
+    assert.ok(search && format);
+    assert.equal(lines[search.endLine - 1], '}');
+    assert.ok(search.endLine < format.startLine);
+    assert.equal(lines[format.endLine - 1], '}');
+  });
+
+  it('hides internal barrier entries from batch_outline and ignores catch/type-arrow false barriers', async () => {
+    const lines = [
+      'function handleErrors(input: string) {',
+      '  let matcher: (value: string) => boolean;',
+      '  const check: (value: string) => boolean = Boolean;',
+      '  try {',
+      '    matcher = check;',
+      '    return [input].filter((x) => matcher(x));',
+      '  } catch (err) {',
+      '    return err ? "catchMarker" : "";',
+      '  }',
+      '}',
+      'function a() {} function b() {}',
+    ];
+    fs.writeFileSync(path.join(workspaceDir, 'src/outline-clean.ts'), `${lines.join('\n')}\n`);
+    const outline = textOf(await outlineTool.handler({ path: 'src/outline-clean.ts' }, workspaceDir));
+    assert.match(outline, /function handleErrors\(input: string\) \[1-10\]/);
+    assert.doesNotMatch(outline, /\b(?:anonymous|ambiguous)\b/);
+    const search = textOf(await batchSearchTool.handler({
+      queries: [
+        { pattern: 'matcher: (value', path: 'src/outline-clean.ts', outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'catch (err)', path: 'src/outline-clean.ts', outputMode: 'symbols', sortBy: 'mtime' },
+      ],
+    }, workspaceDir));
+    assert.match(search, /outline-clean\.ts:1-10 handleErrors <- 2/);
+    assert.match(search, /outline-clean\.ts:1-10 handleErrors <- 7/);
+  });
+
+  it('handles template interpolations, tricky regex contexts, complex arrows, predicates, and shared-line ambiguity', async () => {
+    const lines = [
+      'function hasBacktick(s: string) {',
+      '  return `check: ${s.includes("`")}`;',
+      '}',
+      'function regexEdges(s: string, x: number, y: number) {',
+      '  if (!s) {',
+      '    return false;',
+      '  }',
+      '  /^[a-z]+{$/.test(s);',
+      '  if (s) /foo{/.test(s);',
+      '  else /bar{/.test(s);',
+      '  const ratio = x',
+      '    / y; /*',
+      'function fakeCommented() {}',
+      '*/',
+      '  return /* c */ !/baz{/.test(s) && Boolean(ratio);',
+      '}',
+      'function condCallback(items: string[]) {',
+      '  if (items.some((a) => a.length > 0)) {',
+      '    return "condMarker";',
+      '  }',
+      '  run(() => { return 1; }, () => {',
+      '    return "secondCbMarker";',
+      '  });',
+      '  return "";',
+      '}',
+      'export function runWithRetry(',
+      '  fn: () => Promise<void>,',
+      '  onError: (err: Error) => void,',
+      '): (input: string) => boolean {',
+      '  return () => Boolean(fn && onError && "retryMarker");',
+      '}',
+      'export const parseItem = (raw: string): { id: string; ok: boolean } => {',
+      '  return { id: raw, ok: true };',
+      '};',
+      'export const flatten = <T extends Array<string>>(items: T): string[] => {',
+      '  return items;',
+      '};',
+      'export function isOk(x: unknown): x is { ok: boolean } {',
+      '  return Boolean(x);',
+      '}',
+      'const sum = () =>',
+      '  1 + // add one',
+      '  2;',
+      'export const valA = value! // todo:',
+      'export const valB = count++',
+      'export const valC = 3',
+      'const label = "hello"',
+      '(x: number) => x + 1',
+      'class Bus {',
+      '  static { init(); }',
+      '  subscribe(cb: () => void): { off: () => void } {',
+      '    return { off: cb };',
+      '  }',
+      '  onClick = (e: Event) => {',
+      '    return e;',
+      '  };',
+      '  client =',
+      '    createClient({',
+      '      a: 1,',
+      '    });',
+      '  foo(sep = ")") { return sep; }',
+      '}',
+      'function first() { return 1; } function second() { return 2; }',
+      'function helper() { function first() { return 999; } }',
+    ];
+    const rel = 'src/adversarial-ts.ts';
+    fs.writeFileSync(path.join(workspaceDir, rel), `${lines.join('\n')}\n`);
+
+    const outline = textOf(await outlineTool.handler({ path: rel }, workspaceDir));
+    assert.match(outline, /function hasBacktick\(s: string\) \[1-3\]/);
+    assert.match(outline, /function regexEdges\(s: string, x: number, y: number\) \[4-16\]/);
+    assert.doesNotMatch(outline, /fakeCommented/);
+    assert.match(outline, /function condCallback\(items: string\[\]\) \[17-25\]/);
+    assert.match(outline, /function runWithRetry\(\.\.\.\) \[26-31\]/);
+    assert.match(outline, /function parseItem \[32-34\]/);
+    assert.match(outline, /function flatten \[35-37\]/);
+    assert.match(outline, /function isOk\(x: unknown\) \[38-40\]/);
+    assert.match(outline, /function sum \[41-43\]/);
+    assert.match(outline, /const valA \[44-44\]/);
+    assert.match(outline, /const valB \[45-45\]/);
+    assert.match(outline, /const valC \[46-46\]/);
+    assert.doesNotMatch(outline, /function label/);
+    assert.match(outline, /  method subscribe\(cb: \(\) => void\) \[51-53\]/);
+    assert.match(outline, /  method onClick \[54-56\]/);
+    assert.match(outline, /  method foo\(sep = "\)"\) \[61-61\]/);
+    assert.doesNotMatch(outline, /createClient|init\(/);
+
+    const search = textOf(await batchSearchTool.handler({
+      queries: [
+        { pattern: 'condMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'secondCbMarker', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+        { pattern: 'off: cb', path: rel, outputMode: 'symbols', sortBy: 'mtime' },
+      ],
+    }, workspaceDir));
+    assert.match(search, /adversarial-ts\.ts:17-25 condCallback <- 19/);
+    assert.match(search, /adversarial-ts\.ts:22 \[unclassified\]/);
+    assert.match(search, /adversarial-ts\.ts:51-53 Bus\.subscribe <- 52/);
+
+    // Reading duplicate symbol where one definition shares a line MUST report ambiguity, never silently return helper.first.
+    const readDup = textOf(await readRangesTool.handler({ path: rel, symbols: ['first', 'second'] }, workspaceDir));
+    assert.match(readDup, /ambiguous symbol "first": 2 matches/);
+    assert.doesNotMatch(readDup, /return 999/);
+    assert.match(readDup, /ambiguous symbol "second": shares line 63/);
+  });
+
+  it('deduplicates closest symbol suggestions for same-line overloads and indents visible outline cleanly', async () => {
+    const rel = 'src/overload-suggest.ts';
+    fs.writeFileSync(path.join(workspaceDir, rel), [
+      'function parse(a: string): string; function parse(a: number): number;',
+      'function outer() {',
+      '  items.map(() => {',
+      '    function inner() {',
+      '      return 1;',
+      '    }',
+      '    return inner();',
+      '  });',
+      '}',
+    ].join('\n'));
+    const read = textOf(await readRangesTool.handler({ path: rel, symbols: ['pars'] }, workspaceDir));
+    const matches = read.match(/parse \[1-1\]/g) ?? [];
+    assert.equal(matches.length, 1);
+    const outline = textOf(await outlineTool.handler({ path: rel }, workspaceDir));
+    assert.match(outline, /^function outer\(\) \[2-9\]\n  function inner\(\) \[4-6\]$/m);
+  });
   it('extracts symbols and line ranges for TS, Python, Markdown, JSON, and YAML', async () => {
     const res = await outlineTool.handler(
       {

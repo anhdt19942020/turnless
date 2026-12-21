@@ -95,11 +95,41 @@ Every tool enforces workspace `cwd` containment (`resolveSafePath`) and output b
 
 | Tool | Purpose | Key Inputs |
 | :--- | :--- | :--- |
-| `batch_search` | Run 1–20 `text`, `regex`, `glob` (with `caseSensitive`), `fuzzy` (path-only), or read-only `git` queries (leading `git` optional, per-query `timeoutSec`, default 30 s) in one call | `queries`, `cwd`, `maxChars` |
+| `batch_search` | Run 1–20 `text`, `regex`, `glob` (with `caseSensitive`), `fuzzy` (path-only), or read-only `git` queries (leading `git` optional, per-query `timeoutSec`, default 30 s) in one call; find enclosing definitions with `content` suggestions or `symbols` output | `queries`, `cwd`, `maxChars` |
 | `batch_outline` | Extract 1-based `[startLine, endLine]` symbol ranges across 1–40 files (TS/JS, Python, Go, Rust, Java/C#/PHP, MD, JSON, YAML, CSS, HTML) | `paths`, `cwd`, `maxChars` |
 | `batch_read` | Read targeted line ranges (`files`/`specs`) and/or named `symbols` (`"fn"`, `"Class.method"`) in one read per file with ambiguity & closest-name reporting; a bare `path` reads the whole file (head + next range when over budget) | `files` / `specs`, `path`, `symbols`, `cwd`, `maxChars` |
 | `batch_edit` | Atomic multi-file hunks/creates (`dryRun`, CRLF/LF preservation, full rollback on write error) + optional inline `verify` command (a failed verify keeps the edits; first output line reports write/verify/rollback) | `edits`, `dryRun`, `verify`, `verifyTimeoutSec`, `maxChars` |
 | `batch_check` | Run 1–12 non-interactive commands concurrently (`concurrency` 1–8) with `compact` error-focused or `full` output | `commands`, `concurrency`, `timeoutSec`, `outputMode`, `maxChars` |
+
+---
+
+### From search results to definitions
+
+For `text` and `regex` searches, `content` keeps the matching lines and may suggest enclosing named functions or methods when space permits. Set `outputMode: "symbols"` to return grouped locations instead of code. Locations that cannot be assigned confidently remain unclassified; an incomplete result is not proof that no other matches exist.
+
+Copy each complete `path:start-end` address into `batch_read.specs` to read the definitions in one call, using the same `cwd` as the search. Addresses refer to the file as it was searched; search again after editing it. Duplicate names do not identify a unique definition: use the returned address, or resolve ambiguity before reading by name.
+
+For example, if `src/example.ts` contains the following three lines:
+
+```typescript
+export function greet() {
+  return "hello";
+}
+```
+
+Call `batch_search` with:
+
+```json
+{"queries":[{"type":"text","pattern":"hello","path":"src/example.ts","outputMode":"symbols"}]}
+```
+
+Its location includes `src/example.ts:1-3`. Copy that address into a `batch_read` call:
+
+```json
+{"specs":["src/example.ts:1-3"]}
+```
+
+Use the addresses returned by your own search, rather than these example line numbers.
 
 ---
 

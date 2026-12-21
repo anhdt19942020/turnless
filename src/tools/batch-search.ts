@@ -1,13 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { capOutput, clampMaxChars } from '../core/budget.js';
+import { capOutput, clampMaxChars, HARD_MAX_BYTES } from '../core/budget.js';
+import {
+  parseFileOutline,
+  qualifyOutlineEntries,
+  type IndexedOutlineSymbol,
+} from './outline.js';
 import { isBinaryBuffer, walkFiles, type WalkFileEntry } from '../core/fs-utils.js';
 import { execArgs } from '../core/process.js';
 import { resolveRootCwd, resolveSafePath, validateReadOnlyGitArgs } from '../core/safety.js';
 import type { McpToolDefinition, ToolCallResult, ToolHandlerContext } from '../mcp/server.js';
 
 type QueryType = 'text' | 'regex' | 'glob' | 'fuzzy' | 'git';
-type OutputMode = 'content' | 'files_with_matches' | 'count';
+type OutputMode = 'content' | 'files_with_matches' | 'count' | 'symbols';
 type SortBy = 'path' | 'mtime';
 
 interface SearchQueryInput {
@@ -28,8 +33,20 @@ interface SearchFileItem extends WalkFileEntry {
   relFromSearchRoot: string;
 }
 
+interface MatchLocation {
+  path: string;
+  line: number;
+}
+
+interface TextSearchResult {
+  lines: string[];
+  matches: MatchLocation[];
+  incomplete: boolean;
+  error?: string;
+}
+
 const VALID_QUERY_TYPES = new Set<QueryType>(['text', 'regex', 'glob', 'fuzzy', 'git']);
-const VALID_OUTPUT_MODES = new Set<OutputMode>(['content', 'files_with_matches', 'count']);
+const VALID_OUTPUT_MODES = new Set<OutputMode>(['content', 'files_with_matches', 'count', 'symbols']);
 const VALID_SORT_BY = new Set<SortBy>(['path', 'mtime']);
 const MAX_QUERIES = 20;
 const DEFAULT_MAX_RESULTS = 40;
@@ -192,7 +209,7 @@ function compileGlobMatcher(
 function collectCandidateFiles(targetCwd: string, targetPath: string): SearchFileItem[] {
   const stat = fs.statSync(targetPath);
   if (stat.isFile()) {
-    const relCwd = path.relative(targetCwd, targetPath).replace(/\\/g, '/') || path.basename(targetPath);
+    const relCwd = path.relative(targetCwd, targetPath).split(path.sep).join('/') || path.basename(targetPath);
     return [{
       absPath: targetPath,
       relPath: relCwd,
@@ -207,7 +224,7 @@ function collectCandidateFiles(targetCwd: string, targetPath: string): SearchFil
   return walkFiles(targetPath).map((entry) => ({
     ...entry,
     relFromSearchRoot: entry.relPath,
-    relPath: path.relative(targetCwd, entry.absPath).replace(/\\/g, '/'),
+    relPath: path.relative(targetCwd, entry.absPath).split(path.sep).join('/'),
   }));
 }
 
@@ -217,7 +234,7 @@ function sortFiles(files: SearchFileItem[], sortBy: SortBy): SearchFileItem[] {
     copy.sort((a, b) => b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath));
     return copy;
   }
-  copy.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  copy.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
   return copy;
 }
 
@@ -330,7 +347,7 @@ function runPureNodeTextSearch(
   targetCwd: string,
   targetPath: string,
   query: SearchQueryInput,
-): { lines: string[]; totalMatched: number; error?: string } {
+): TextSearchResult {
   const type = query.type as 'text' | 'regex';
   const caseSensitive = query.caseSensitive ?? true;
   const multiline = query.multiline ?? false;
@@ -345,17 +362,19 @@ function runPureNodeTextSearch(
     try {
       globMatcher = compileGlobMatcher(query.glob, true);
     } catch (err) {
-      return { lines: [], totalMatched: 0, error: (err as Error).message };
+      return { lines: [], matches: [], incomplete: false, error: (err as Error).message };
     }
     files = files.filter((f) => globMatcher(f.relFromSearchRoot));
   }
   files = sortFiles(files, sortBy);
 
   const outputLines: string[] = [];
+  const matches: MatchLocation[] = [];
   let totalCount = 0;
+  let incomplete = false;
 
   for (const file of files) {
-    if (totalCount >= maxResults) break;
+    if (totalCount >= maxResults && outputMode !== 'symbols') break;
     if (file.size > MAX_SEARCH_FILE_BYTES) continue;
 
     let buf: Buffer;
@@ -392,19 +411,23 @@ function runPureNodeTextSearch(
 
     const remaining = maxResults - totalCount;
     const cappedMatches = matchedLineNums.slice(0, remaining);
-    const formatted = formatMatchesWithContext(file.relPath, lines, cappedMatches, contextLines);
-    outputLines.push(...formatted);
+    matches.push(...cappedMatches.map((line) => ({ path: file.relPath, line })));
+    if (matchedLineNums.length > remaining) incomplete = true;
+    if (outputMode !== 'symbols') {
+      outputLines.push(...formatMatchesWithContext(file.relPath, lines, cappedMatches, contextLines));
+    }
     totalCount += cappedMatches.length;
+    if (incomplete) break;
   }
 
-  return { lines: outputLines, totalMatched: totalCount };
+  return { lines: outputLines, matches, incomplete };
 }
 
 async function tryRgSearch(
   targetCwd: string,
   targetRelPath: string,
   query: SearchQueryInput,
-): Promise<{ usedRg: boolean; lines: string[] }> {
+): Promise<{ usedRg: boolean; lines: string[]; matches: MatchLocation[]; incomplete: boolean }> {
   const multiline = query.multiline ?? false;
   const sortBy = query.sortBy ?? 'path';
   const contextLines = clampInt(query.contextLines, 0, 0, MAX_CONTEXT_LINES);
@@ -414,20 +437,21 @@ async function tryRgSearch(
 
   // Use pure-Node when mtime sort or multiline is requested so behavior stays identical.
   if (multiline || sortBy === 'mtime') {
-    return { usedRg: false, lines: [] };
+    return { usedRg: false, lines: [], matches: [], incomplete: false };
   }
 
   const hasRg = await checkRgAvailable(targetCwd);
   if (!hasRg) {
-    return { usedRg: false, lines: [] };
+    return { usedRg: false, lines: [], matches: [], incomplete: false };
   }
 
   // rg prints Windows paths with `\`; --path-separator fixes only the path so code content keeps its backslashes.
-  const rgArgs = ['--no-heading', '--color', 'never', '--path-separator', '/'];
+  const rgArgs = ['--no-heading', '--color', 'never', '--path-separator', '/', '--sort', 'path'];
   if (query.type === 'text') rgArgs.push('-F');
   if (!caseSensitive) rgArgs.push('-i');
   if (query.glob) rgArgs.push('-g', query.glob);
 
+  const includeContext = contextLines > 0 && outputMode !== 'symbols';
   if (outputMode === 'files_with_matches') {
     rgArgs.push('-l');
   } else if (outputMode === 'count') {
@@ -435,41 +459,209 @@ async function tryRgSearch(
   } else {
     // --null ends each path with NUL, so a ':' or '-' in a file name is never read as the line separator.
     rgArgs.push('-n', '-H', '--null');
-    if (contextLines > 0) {
+    if (includeContext) {
       rgArgs.push('-C', String(contextLines));
     }
   }
 
-  rgArgs.push('--', query.pattern, targetRelPath);
+  const rgTarget = targetRelPath === '.' || targetRelPath.startsWith('./')
+    ? targetRelPath
+    : `./${targetRelPath}`;
+  rgArgs.push('--', query.pattern, rgTarget);
 
   const res = await execArgs('rg', rgArgs, { cwd: targetCwd, timeoutMs: 10000 });
   if (res.timedOut || res.exitCode === 2 || (res.exitCode !== 0 && res.exitCode !== 1)) {
-    return { usedRg: false, lines: [] };
+    return { usedRg: false, lines: [], matches: [], incomplete: false };
   }
-
-  const rawLines = res.stdout
-    .split(/\r?\n/)
-    .map((l) => l.replace(/^\.\//, ''))
-    .filter((l) => l.length > 0);
 
   if (outputMode === 'files_with_matches' || outputMode === 'count') {
-    return { usedRg: true, lines: rawLines.slice(0, maxResults) };
+    const rawLines = res.stdout.split(/\r?\n/).map((line) => line.replace(/^\.\//, '')).filter(Boolean);
+    return { usedRg: true, lines: rawLines.slice(0, maxResults), matches: [], incomplete: res.truncated || rawLines.length > maxResults };
   }
 
-  const capped: string[] = [];
-  let matchCount = 0;
-  for (const line of rawLines) {
-    const formatted = formatRgContentLine(line);
-    if (formatted.isMatch) {
-      if (matchCount >= maxResults) break;
-      matchCount++;
+  // A path may itself contain newlines; only the NUL identifies where its line ends.
+  const rawLines: string[] = [];
+  let position = 0;
+  while (position < res.stdout.length) {
+    if (
+      includeContext
+      && position > 0
+      && (res.stdout.startsWith('--\n', position) || res.stdout.startsWith('--\r\n', position))
+    ) {
+      rawLines.push('--');
+      position += res.stdout.startsWith('--\r\n', position) ? 4 : 3;
+      continue;
     }
-    capped.push(formatted.text);
+    const nul = res.stdout.indexOf('\0', position);
+    if (nul < 0) break;
+    const newline = res.stdout.indexOf('\n', nul + 1);
+    const end = newline < 0 ? res.stdout.length : newline;
+    rawLines.push(res.stdout.slice(position, end).replace(/\r$/, '').replace(/^\.\//, ''));
+    position = newline < 0 ? res.stdout.length : newline + 1;
   }
-  return { usedRg: true, lines: capped };
+  const partialLastLine = res.truncated && !res.stdout.endsWith('\n');
+  const capped: string[] = [];
+  const pendingContext: string[] = [];
+  const matches: MatchLocation[] = [];
+  let lastMatch: MatchLocation | null = null;
+  let incomplete = res.truncated;
+
+  for (const [index, line] of rawLines.entries()) {
+    if (line === '--') {
+      if (matches.length >= maxResults) break;
+      if (outputMode !== 'symbols') pendingContext.push('--');
+      continue;
+    }
+
+    const nul = line.indexOf('\0');
+    const parsed = nul >= 0 ? RG_LINE_AFTER_PATH_RE.exec(line.slice(nul + 1)) : null;
+    const formatted = formatRgContentLine(line);
+    const matchPath = nul >= 0 ? line.slice(0, nul) : '';
+    const lineNum = parsed ? Number(parsed[1]) : 0;
+
+    if (formatted.isMatch) {
+      if (matches.length >= maxResults) {
+        incomplete = true;
+        if (
+          outputMode !== 'symbols'
+          && includeContext
+          && lastMatch
+          && matchPath === lastMatch.path
+          && lineNum <= lastMatch.line + contextLines
+          && parsed
+        ) {
+          capped.push(`${matchPath}-${lineNum}- ${truncateLine(parsed[3] ?? '')}`);
+          continue;
+        }
+        break;
+      }
+
+      if (outputMode !== 'symbols') {
+        if (pendingContext.length > 0) {
+          capped.push(...pendingContext);
+          pendingContext.length = 0;
+        }
+        capped.push(formatted.text);
+      }
+      if (parsed && !(partialLastLine && index === rawLines.length - 1)) {
+        const loc = { path: matchPath, line: lineNum };
+        matches.push(loc);
+        lastMatch = loc;
+      }
+      continue;
+    }
+
+    if (outputMode === 'symbols') continue;
+
+    const isPostContextOfLast =
+      includeContext
+      && lastMatch !== null
+      && matchPath === lastMatch.path
+      && lineNum > lastMatch.line
+      && lineNum <= lastMatch.line + contextLines;
+    if (isPostContextOfLast) {
+      capped.push(formatted.text);
+      continue;
+    }
+    if (matches.length >= maxResults) break;
+    pendingContext.push(formatted.text);
+  }
+  return { usedRg: true, lines: capped, matches, incomplete };
 }
 
-const RG_LINE_AFTER_PATH_RE = /^(\d+)([:-])(.*)$/;
+const MAX_SYMBOL_FILES = 10;
+const MAX_SYMBOL_ITEMS = 30;
+const MAX_HINT_CHARS = 1500;
+const MAX_SYMBOL_FILE_BYTES = 4 * 1024 * 1024;
+const INCOMPLETE_SYMBOLS = '[incomplete: search or symbol results were limited]';
+const CALLABLE_KIND_RE = /^(function|method(?: \(.*\))?|func|fn|def|async def)$/;
+
+function readSymbolRanges(cwd: string, relPath: string): IndexedOutlineSymbol[] | null {
+  // batch_read trims specs and parses them line-by-line; such paths cannot round-trip safely.
+  if (!relPath || relPath !== relPath.trim() || /[\r\n\0\u2028\u2029]/.test(relPath)) return null;
+  const safe = resolveSafePath(cwd, relPath);
+  if (!safe.ok) return null;
+  let fd: number | undefined;
+  try {
+    const beforeOpen = fs.statSync(safe.resolved);
+    if (!beforeOpen.isFile() || beforeOpen.size > MAX_SYMBOL_FILE_BYTES) return null;
+    fd = fs.openSync(safe.resolved, 'r');
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_SYMBOL_FILE_BYTES) return null;
+    const buffer = fs.readFileSync(fd);
+    if (buffer.length > MAX_SYMBOL_FILE_BYTES || isBinaryBuffer(buffer)) return null;
+    const text = buffer.toString('utf8');
+    return qualifyOutlineEntries(parseFileOutline(relPath, text, text.split(/\r?\n/)).entries);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function hasBarrierForMatch(ranges: IndexedOutlineSymbol[], best: IndexedOutlineSymbol, matchLine: number): boolean {
+  return ranges.some(({ entry }) => {
+    if (entry.kind === 'ambiguous') {
+      return [matchLine, best.entry.startLine, best.entry.endLine].some(
+        (line) => entry.startLine <= line && entry.endLine >= line,
+      );
+    }
+    return entry.kind === 'anonymous'
+      && entry.startLine <= matchLine && entry.endLine >= matchLine
+      && entry.startLine >= best.entry.startLine && entry.endLine <= best.entry.endLine;
+  });
+}
+
+function groupSymbolLocations(
+  cwd: string,
+  matches: MatchLocation[],
+  cache: Map<string, IndexedOutlineSymbol[] | null>,
+  includeUnclassified: boolean,
+): { lines: string[]; incomplete: boolean } {
+  const groups = new Map<string, { label: string; lines: Set<number> }>();
+  let incomplete = false;
+  for (const match of matches) {
+    if (!match.path || match.path !== match.path.trim() || /[\r\n\0\u2028\u2029]/.test(match.path)) {
+      incomplete = true;
+      continue;
+    }
+    if (!cache.has(match.path)) {
+      if (cache.size >= MAX_SYMBOL_FILES) {
+        incomplete = true;
+        continue;
+      }
+      cache.set(match.path, readSymbolRanges(cwd, match.path));
+    }
+    const ranges = cache.get(match.path) ?? [];
+    const candidates = ranges
+      .filter(({ entry }) => entry.startLine <= match.line && entry.endLine >= match.line && CALLABLE_KIND_RE.test(entry.kind))
+      .sort((a, b) => (a.entry.endLine - a.entry.startLine) - (b.entry.endLine - b.entry.startLine));
+    const best = candidates[0];
+    const hasTiedRange = best !== undefined && candidates.some(
+      (item, index) => index > 0 && item.entry.startLine === best.entry.startLine && item.entry.endLine === best.entry.endLine,
+    );
+    const isResolved = best !== undefined && best.qualifiedName.length > 0 && !hasTiedRange && !hasBarrierForMatch(ranges, best, match.line);
+    if (!isResolved && !includeUnclassified) continue;
+
+    const label = isResolved
+      ? `${match.path}:${best.entry.startLine}-${best.entry.endLine} ${best.qualifiedName}`
+      : `${match.path}:${match.line} [unclassified]`;
+    let group = groups.get(label);
+    if (!group) {
+      group = { label, lines: new Set<number>() };
+      groups.set(label, group);
+    }
+    group.lines.add(match.line);
+  }
+  return {
+    lines: [...groups.values()].map((group) => group.label.includes(' [unclassified]')
+      ? group.label
+      : `${group.label} <- ${[...group.lines].sort((a, b) => a - b).join(',')}`),
+    incomplete,
+  };
+}
+
+const RG_LINE_AFTER_PATH_RE = /^(\d+)([:-])([\s\S]*)$/;
 
 /**
  * Render one `rg -n --null` line exactly like the built-in search (`path:12: text`, context `path-11- text`), so
@@ -723,6 +915,9 @@ function validateQueryShape(raw: unknown, idx: number): { ok: true; query: Searc
   if (obj.outputMode !== undefined && (typeof obj.outputMode !== 'string' || !VALID_OUTPUT_MODES.has(obj.outputMode as OutputMode))) {
     return { ok: false, error: `Query #${idx + 1} has invalid outputMode "${String(obj.outputMode)}"` };
   }
+  if (obj.outputMode === 'symbols' && type !== 'text' && type !== 'regex') {
+    return { ok: false, error: `Query #${idx + 1} symbols mode requires text or regex` };
+  }
   if (obj.sortBy !== undefined && (typeof obj.sortBy !== 'string' || !VALID_SORT_BY.has(obj.sortBy as SortBy))) {
     return { ok: false, error: `Query #${idx + 1} has invalid sortBy "${String(obj.sortBy)}"` };
   }
@@ -771,7 +966,7 @@ export const batchSearchTool: McpToolDefinition = {
             glob: { type: 'string' },
             caseSensitive: { type: 'boolean' },
             multiline: { type: 'boolean' },
-            outputMode: { type: 'string', enum: ['content', 'files_with_matches', 'count'] },
+            outputMode: { type: 'string', enum: ['content', 'files_with_matches', 'count', 'symbols'], description: 'symbols returns grouped function locations for text or regex' },
             contextLines: { type: 'number', minimum: 0, maximum: MAX_CONTEXT_LINES },
             maxResults: { type: 'number', minimum: 1, maximum: MAX_ALLOWED_RESULTS },
             sortBy: { type: 'string', enum: ['path', 'mtime'] },
@@ -827,6 +1022,7 @@ export const batchSearchTool: McpToolDefinition = {
     const targetCwd = rootRes.cwd;
 
     let hasFatalOrSafetyError = false;
+    const searchResults: Array<{ mode: OutputMode; result: TextSearchResult } | undefined> = [];
     const sections = await Promise.all(
       rawQueries.map(async (rawQuery, idx): Promise<string> => {
         const parsed = validateQueryShape(rawQuery, idx);
@@ -888,24 +1084,88 @@ export const batchSearchTool: McpToolDefinition = {
           }
         }
 
-        const rgAttempt = await tryRgSearch(targetCwd, safePath.relative, q);
-        if (rgAttempt.usedRg) {
-          return `${header}\n${rgAttempt.lines.length > 0 ? rgAttempt.lines.join('\n') : '(no matches)'}`;
-        }
-
-        const fallback = runPureNodeTextSearch(targetCwd, targetPath, q);
-        if (fallback.error) {
+        const targetRelPath = path.relative(targetCwd, targetPath).split(path.sep).join('/') || '.';
+        const rgAttempt = await tryRgSearch(targetCwd, targetRelPath, q);
+        const result = rgAttempt.usedRg ? rgAttempt : runPureNodeTextSearch(targetCwd, targetPath, q);
+        if ('error' in result && result.error) {
           hasFatalOrSafetyError = true;
-          return `${header}\n[error] ${fallback.error}`;
+          return `${header}\n[error] ${result.error}`;
         }
-        return `${header}\n${fallback.lines.length > 0 ? fallback.lines.join('\n') : '(no matches)'}`;
+        const mode = q.outputMode ?? 'content';
+        if (mode === 'content' || mode === 'symbols') searchResults[idx] = { mode, result };
+        if (mode === 'symbols' && (result.matches.length > 0 || result.incomplete)) return header;
+        const rendered = result.lines.length > 0 ? result.lines.join('\n') : '(no matches)';
+        return `${header}\n${rendered}`;
       }),
     );
 
     const maxChars = clampMaxChars(typeof args.maxChars === 'number' ? args.maxChars : undefined);
-    const capped = capOutput(sections.join('\n\n'), maxChars);
+    const original = sections.join('\n\n');
+    const originalCapped = capOutput(original, maxChars);
+    let output = originalCapped.text;
+    const symbolIndexes = searchResults.flatMap((search, idx) =>
+      search?.mode === 'symbols' && (search.result.matches.length > 0 || search.result.incomplete) ? [idx] : []);
+    const noticeFor = (indexes: number[]): string => indexes.length
+      ? `\n${INCOMPLETE_SYMBOLS} queries: ${indexes.map((idx) => idx + 1).join(',')}` : '';
+    const reservedNotice = noticeFor(symbolIndexes);
+    const incompleteIndexes: number[] = [];
+    const cache = new Map<string, IndexedOutlineSymbol[] | null>();
+    let itemCount = 0;
+    let hintChars = 0;
+    const fits = (text: string): boolean => text.length <= maxChars && Buffer.byteLength(text) <= HARD_MAX_BYTES;
+    const order = [...symbolIndexes, ...searchResults.flatMap((search, idx) => search?.mode === 'content' ? [idx] : [])];
+    for (const idx of order) {
+      const search = searchResults[idx];
+      if (!search || (!search.result.matches.length && !search.result.incomplete)) continue;
+      if (originalCapped.truncated) {
+        if (search.mode === 'symbols') incompleteIndexes.push(idx);
+        continue;
+      }
+      const grouped = groupSymbolLocations(targetCwd, search.result.matches, cache, search.mode === 'symbols');
+      const prefix = `\n\n## [${idx + 1}] ${search.mode === 'symbols' ? 'symbols' : 'function locations'}`;
+      let extra = prefix;
+      let incomplete = grouped.incomplete || search.result.incomplete;
+      for (const line of grouped.lines) {
+        const next = `${extra}\n${line}`;
+        if (itemCount >= MAX_SYMBOL_ITEMS
+          || (search.mode === 'content' && hintChars + next.length > MAX_HINT_CHARS)
+          || !fits(output + next + reservedNotice)) {
+          incomplete = true;
+          break;
+        }
+        extra = next;
+        itemCount++;
+      }
+      if (extra !== prefix) {
+        output += extra;
+        if (search.mode === 'content') hintChars += extra.length;
+      }
+      if (search.mode === 'symbols' && incomplete) incompleteIndexes.push(idx);
+    }
+    const notice = noticeFor(incompleteIndexes);
+    if (notice) {
+      const footerStart = originalCapped.truncated ? output.lastIndexOf('\n\n[truncated:') : -1;
+      let footer = footerStart >= 0 ? output.slice(footerStart) : '';
+      if (footer) output = output.slice(0, footerStart);
+      let dropped = false;
+      if (footer && !fits(footer + notice)) footer = '\n[content truncated]';
+      while (output && !fits(output + footer + notice + (dropped && !footer ? '\n[content truncated]' : ''))) {
+        const lastNewline = output.lastIndexOf('\n');
+        if (lastNewline > 0) {
+          output = output.slice(0, lastNewline);
+        } else {
+          const lastCode = output.charCodeAt(output.length - 1);
+          const prevCode = output.length >= 2 ? output.charCodeAt(output.length - 2) : 0;
+          const step = lastCode >= 0xDC00 && lastCode <= 0xDFFF && prevCode >= 0xD800 && prevCode <= 0xDBFF ? 2 : 1;
+          output = output.slice(0, -step);
+        }
+        dropped = true;
+      }
+      if (footer) footer = footer.replace(/showed \d+ of/, `showed ${output.length} of`);
+      output += footer + (dropped && !footer ? '\n[content truncated]' : '') + notice;
+    }
     return {
-      content: [{ type: 'text', text: capped.text }],
+      content: [{ type: 'text', text: output }],
       ...(hasFatalOrSafetyError ? { isError: true } : {}),
     };
   },

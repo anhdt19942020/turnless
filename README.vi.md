@@ -95,11 +95,41 @@ Mọi tool đều kiểm tra ranh giới thư mục `cwd` (`resolveSafePath`) v�
 
 | Tool | Công dụng | Tham số chính |
 | :--- | :--- | :--- |
-| `batch_search` | Chạy 1–20 truy vấn `text`, `regex`, `glob` (hỗ trợ `caseSensitive`), `fuzzy` (tìm đường dẫn file), hoặc `git` chỉ-đọc (không bắt buộc tiền tố `git`, `timeoutSec` theo từng truy vấn, mặc định 30 giây) trong 1 lần gọi | `queries`, `cwd`, `maxChars` |
+| `batch_search` | Chạy 1–20 truy vấn `text`, `regex`, `glob` (hỗ trợ `caseSensitive`), `fuzzy` (tìm đường dẫn file), hoặc `git` chỉ-đọc (không bắt buộc tiền tố `git`, `timeoutSec` theo từng truy vấn, mặc định 30 giây) trong 1 lần gọi; tìm định nghĩa bao quanh qua gợi ý `content` hoặc đầu ra `symbols` | `queries`, `cwd`, `maxChars` |
 | `batch_outline` | Trích xuất cấu trúc symbol và dải dòng `[startLine, endLine]` (1-based) cho 1–40 file (TS/JS, Python, Go, Rust, Java/C#/PHP, MD, JSON, YAML, CSS, HTML) | `paths`, `cwd`, `maxChars` |
 | `batch_read` | Đọc nhiều đoạn dòng (`files`/`specs`) và/hoặc tra cứu `symbols` (`"fn"`, `"Class.method"`) trong 1 lần đọc mỗi file, báo rõ trùng tên và gợi ý gần nhất; chỉ truyền `path` thì đọc cả file (vượt ngân sách thì trả phần đầu kèm dải dòng đọc tiếp) | `files` / `specs`, `path`, `symbols`, `cwd`, `maxChars` |
 | `batch_edit` | Sửa/tạo nhiều file nguyên tử (`dryRun`, giữ nguyên CRLF/LF, rollback khi lỗi ghi) + tùy chọn chạy `verify` ngay sau khi sửa (verify lỗi thì vẫn giữ thay đổi; dòng đầu output báo trạng thái ghi/verify/rollback) | `edits`, `dryRun`, `verify`, `verifyTimeoutSec`, `maxChars` |
 | `batch_check` | Chạy đồng thời 1–12 lệnh (`concurrency` 1–8) với đầu ra `compact` gọn lỗi hoặc `full` | `commands`, `concurrency`, `timeoutSec`, `outputMode`, `maxChars` |
+
+---
+
+### Từ kết quả tìm kiếm đến định nghĩa
+
+Với truy vấn `text` và `regex`, `content` giữ các dòng khớp và có thể gợi ý hàm hoặc phương thức có tên bao quanh khi còn chỗ. Chọn `outputMode: "symbols"` để nhận các vị trí đã gộp thay vì nội dung code. Vị trí không thể xác định chắc chắn sẽ chưa được phân loại; kết quả chưa đầy đủ không chứng minh rằng không còn dòng khớp khác.
+
+Sao chép từng địa chỉ `path:start-end` đầy đủ vào `batch_read.specs` để đọc các định nghĩa trong một lần gọi, với cùng `cwd` như khi tìm kiếm. Địa chỉ ứng với trạng thái file lúc tìm; hãy tìm lại sau khi sửa file. Tên trùng không xác định duy nhất một định nghĩa: dùng địa chỉ trả về hoặc làm rõ sự mơ hồ trước khi đọc theo tên.
+
+Ví dụ, nếu `src/example.ts` có ba dòng sau:
+
+```typescript
+export function greet() {
+  return "hello";
+}
+```
+
+Gọi `batch_search` với:
+
+```json
+{"queries":[{"type":"text","pattern":"hello","path":"src/example.ts","outputMode":"symbols"}]}
+```
+
+Vị trí trả về có `src/example.ts:1-3`. Sao chép địa chỉ đó vào lệnh gọi `batch_read`:
+
+```json
+{"specs":["src/example.ts:1-3"]}
+```
+
+Hãy dùng địa chỉ từ kết quả tìm kiếm thực tế, thay vì số dòng trong ví dụ.
 
 ---
 
