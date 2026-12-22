@@ -11,6 +11,8 @@ export interface OutlineEntry {
   startLine: number;
   endLine: number;
   depth: number;
+  /** Real last line of a class whose range was clamped to one shared line. */
+  scopeEndLine?: number;
 }
 
 export interface ParsedOutline {
@@ -40,23 +42,26 @@ export function extractOutlineBaseName(rawName: string): string {
  * parent scope chain so `batch_search` and `batch_read` share one naming rule.
  */
 export function qualifyOutlineEntries(entries: OutlineEntry[]): IndexedOutlineSymbol[] {
-  const stack: Array<{ depth: number; name: string }> = [];
+  const stack: Array<{ depth: number; name: string; endLine: number }> = [];
   const qualified: IndexedOutlineSymbol[] = [];
 
   for (const entry of entries) {
-    while (stack.length > 0 && stack[stack.length - 1]!.depth >= entry.depth) {
+    while (
+      stack.length > 0
+      && (stack[stack.length - 1]!.depth >= entry.depth || stack[stack.length - 1]!.endLine < entry.startLine)
+    ) {
       stack.pop();
     }
     const parent = stack[stack.length - 1];
     if (entry.kind === 'anonymous' || (entry.kind === 'ambiguous' && !entry.name)) {
       qualified.push({ entry, baseName: '', qualifiedName: '' });
-      stack.push({ depth: entry.depth, name: parent?.name ?? '' });
+      stack.push({ depth: entry.depth, name: parent?.name ?? '', endLine: entry.scopeEndLine ?? entry.endLine });
       continue;
     }
     const baseName = extractOutlineBaseName(entry.name);
     const qualifiedName = parent?.name ? `${parent.name}.${baseName}` : baseName;
     qualified.push({ entry, baseName, qualifiedName });
-    stack.push({ depth: entry.depth, name: qualifiedName });
+    stack.push({ depth: entry.depth, name: qualifiedName, endLine: entry.scopeEndLine ?? entry.endLine });
   }
   return qualified;
 }
@@ -79,64 +84,6 @@ interface BraceScanOptions {
 }
 
 const TYPE_PREFIX_TOKENS = new Set([':', '|', '&', '<', ',', '[', '(', '?']);
-const CONTROL_FLOW_KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'throw', 'new', 'super', 'with']);
-const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'switch', 'catch', 'with']);
-const REGEX_PREFIX_KEYWORDS = new Set([
-  'return', 'throw', 'case', 'yield', 'await', 'else', 'do',
-  'typeof', 'void', 'delete', 'in', 'instanceof', 'of', 'new',
-]);
-const RETURN_TYPE_PREFIX_KEYWORDS = new Set([
-  'is', 'asserts', 'readonly', 'keyof', 'typeof', 'infer', 'extends', 'new', 'unique',
-]);
-const MAX_ARROW_HEADER_LINES = 64;
-
-const TS_FUNCTION_PREFIX_RE = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\b\s*(\*?)\s*([A-Za-z_$][A-Za-z0-9_$]*)/;
-const TS_METHOD_PREFIX_RE = /^(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*(\*?)\s*([A-Za-z_$#][A-Za-z0-9_$]*)/;
-const TS_TYPE_PREFIX_RE = /^(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)/;
-const TS_CLASS_PREFIX_RE = /^(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)/;
-const TS_CLASS_FIELD_RE = /^(?:(?:public|private|protected|static|readonly|override|declare|accessor)\s+)*([A-Za-z_$#][A-Za-z0-9_$]*)(?:\s*[?!])?(?=\s*[:=])/;
-const TS_INLINE_FUNCTION_RE = /(?<![.\w$])function\b(?:\s*\*)?(?:\s+[A-Za-z_$][\w$]*)?\s*(?:<|\()/;
-const TS_CONTINUATION_TAIL_KEYWORDS = new Set(['else', 'catch', 'finally', 'while']);
-const NON_METHOD_HEADER_KEYWORDS = new Set([
-  'return', 'throw', 'case', 'yield', 'await', 'else', 'do', 'typeof', 'void',
-  'delete', 'in', 'instanceof', 'of', 'new', 'async', 'if', 'while', 'for', 'switch', 'catch', 'with',
-]);
-
-interface TsJsBlockScanOptions {
-  expectParenHeader?: boolean;
-  skipHeaderGenerics?: boolean;
-  isArrowFunction?: boolean;
-  expectConciseBodyStart?: boolean;
-  braceBodyAllowed?: boolean;
-  stopAtExpressionBoundary?: boolean;
-  startCol?: number;
-}
-
-interface TsJsBlockScanResult {
-  endLine: number;
-  endCol: number;
-  bodyOpenLine: number;
-  bodyOpenCol: number;
-  arrowLine: number;
-  arrowCol: number;
-}
-
-interface MaskedTsJsFile {
-  codeLines: string[];
-  openTemplateAtEnd: boolean[];
-}
-
-interface LineSegment {
-  text: string;
-  startCol: number;
-}
-
-interface SegmentDeclaration {
-  name: string;
-  kind: 'class' | 'callable';
-  hasParen: boolean;
-  isArrow: boolean;
-}
 
 function endsWithClosingAngle(maskedLine: string, typeOnly = false): boolean {
   const trimmed = maskedLine.trimEnd();
@@ -183,1393 +130,1798 @@ function lineRequiresContinuation(maskedLine: string, nextMaskedLine: string, ty
   return continuesTail || continuesNext;
 }
 
-function findBalancedClose(text: string, openIdx: number, openCh: string, closeCh: string): number {
-  let depth = 0;
-  for (let i = openIdx; i < text.length; i++) {
-    const ch = text[i]!;
-    if (openCh === '<' && ch === '=' && text[i + 1] === '>') {
+// ---------------------------------------------------------------------------
+// TS/JS structural parser: a stateless tokenizer plus a recursive-descent scan.
+// It never evaluates code; it only finds declaration/callback boundaries so
+// `batch_outline`, `batch_read` symbols and `batch_search` symbols agree.
+// ---------------------------------------------------------------------------
+
+type TokKind = 'id' | 'num' | 'str' | 'tpl' | 'tplHead' | 'tplMid' | 'tplTail' | 're' | 'jsx' | 'jsxEnd' | 'p';
+
+interface Tok {
+  k: TokKind;
+  /** Source text for identifiers and punctuators; empty for literals. */
+  v: string;
+  line: number;
+  endLine: number;
+  start: number;
+  end: number;
+  /** A line break separates this token from the previous one. */
+  nl: boolean;
+  /** Partner bracket, `jsxEnd` of a `jsx` token, or next template part; -1 when unpaired. */
+  match: number;
+}
+
+interface OpenBrackets {
+  '(': number;
+  '[': number;
+  '{': number;
+}
+
+/** One open construct of the tokenizer: a bracket, a `${` substitution or a JSX element. */
+interface Frame {
+  kind: 'bracket' | 'template' | 'jsx';
+  /** Index of the opening token; -1 for a JSX element nested in another one. */
+  idx: number;
+  opener: string;
+  /** `(` of an `if`/`while`/`for`/`with` head, after which an expression starts. */
+  control: boolean;
+  /** Bracket counts of the region around a template or JSX frame. */
+  outer: OpenBrackets;
+  tagName: string;
+  inChildren: boolean;
+  angleDepth: number;
+  /** Last significant character code of the opening tag. */
+  lastCode: number;
+}
+
+interface Rec {
+  idx: number;
+  entry: OutlineEntry;
+  startPos: number;
+  endPos: number;
+  parent: number;
+  /** Last line of the header: the `{` opening the body, or `=>` for a concise arrow. */
+  headEndLine: number;
+  drop: boolean;
+}
+
+interface ArrowHeader {
+  startIdx: number;
+  paramOpen: number;
+  paramClose: number;
+  arrowIdx: number;
+  hasReturnType: boolean;
+}
+
+interface Parser {
+  text: string;
+  toks: Tok[];
+  recs: Rec[];
+  scopes: number[];
+  /** `<` token index to the index after its `>`, or -1 when it is not a type list. */
+  angleEnds: Map<number, number>;
+  arrowHeaders: Map<number, ArrowHeader | null>;
+  /** Range already known to hold no body, so malformed headers are not searched again. */
+  bodyless: { end: number; stop: number };
+  /** Minimum `?`−`:` balance drop from a token to the end of its bracket segment (< 0 means a trailing `:`). */
+  ternaryDrops: Map<number, number>;
+}
+
+interface InitContext {
+  name: string | null;
+  startIdx: number;
+  nameIdx: number;
+  kind: 'function' | 'method';
+  constKind: string | null;
+}
+
+interface ExprOptions {
+  stopComma?: boolean;
+  /** Class `extends` clause: `<` always opens type arguments and `{` always opens the class body. */
+  heritage?: boolean;
+}
+
+const JSX_EXTENSIONS = new Set(['.tsx', '.jsx', '.js', '.mjs', '.cjs']);
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'yield', 'await', 'else', 'do', 'default',
+  'typeof', 'void', 'delete', 'in', 'instanceof', 'of', 'new',
+]);
+const OPERATOR_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'yield', 'await', 'else', 'do',
+  'typeof', 'void', 'delete', 'in', 'instanceof', 'of', 'new',
+  'extends', 'as', 'satisfies', 'keyof',
+]);
+const RESTRICTED_KEYWORDS = new Set(['return', 'break', 'continue', 'throw', 'yield']);
+const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+const HEADER_STOP_KEYWORDS = new Set([
+  'class', 'interface', 'enum', 'function', 'const', 'let', 'var', 'export', 'import', 'return',
+]);
+const PUNCT3 = new Set(['===', '!==', '**=', '...', '&&=', '||=', '??=', '<<=']);
+const PUNCT2 = new Set([
+  '=>', '==', '!=', '&&', '||', '??', '?.', '**', '++', '--', '<<', '<=',
+  '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=',
+]);
+const CONTINUATION_PUNCT = new Set([
+  '.', '?.', ',', '=', '=>', '?', ':', '*', '/', '%', '&', '|', '^', '**', '==', '!=', '===', '!==',
+  '&&', '||', '??', '<', '>', '<=', '<<', '<<=', '+', '-', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=',
+  '&&=', '||=', '??=', '**=', '(', '[',
+]);
+const TYPE_PREFIX_OPS = new Set(['keyof', 'unique', 'readonly', 'infer', 'asserts', 'typeof']);
+const ANGLE_ALLOWED_PUNCT = new Set([',', '|', '&', '?', ':', '.', '=', '=>', '...', '-', '+', '*']);
+const PARAM_MODIFIERS = new Set(['public', 'private', 'protected', 'readonly', 'override']);
+const MEMBER_MODIFIERS = new Set([
+  'public', 'private', 'protected', 'static', 'readonly', 'override', 'abstract', 'declare', 'accessor', 'async', 'get', 'set',
+]);
+const MULTILINE_MEMBER_MODIFIERS = new Set(['static', 'get', 'set']);
+const BLOCK_ONLY_KEYWORDS = new Set([
+  'return', 'throw', 'const', 'let', 'var', 'function', 'class', 'try', 'do', 'break', 'continue', 'debugger',
+]);
+const MEMBER_NAME_FOLLOWERS = new Set(['(', '<', '=', ':', ';', '?', '!', ',', '}']);
+const MAX_TYPE_DEPTH = 64;
+
+function isUnicodeSpace(code: number): boolean {
+  return code === 0xa0 || code === 0xfeff || code === 0x2028 || code === 0x2029;
+}
+
+function isIdentStart(code: number): boolean {
+  return (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || code === 95 || code === 36
+    || (code >= 128 && !isUnicodeSpace(code));
+}
+
+function isDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isIdentPart(code: number): boolean {
+  return isIdentStart(code) || isDigit(code);
+}
+
+function isTagNamePart(code: number): boolean {
+  return isIdentPart(code) || code === 45 || code === 46 || code === 58;
+}
+
+function skipSpacesAndComments(text: string, from: number): number {
+  let i = from;
+  while (i < text.length) {
+    const c = text.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13 || isUnicodeSpace(c)) {
       i++;
       continue;
     }
-    if (ch === openCh) {
-      depth++;
-    } else if (ch === closeCh) {
-      depth--;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
-}
-
-/**
- * Match a TS/JS declaration prefix followed by optional nested/multiline `<...>` generics and a
- * required delimiter (`(` for functions/methods, `=` for type aliases).
- */
-function matchDeclarationWithGenerics(
-  codeLines: string[],
-  startIdx: number,
-  prefixRe: RegExp,
-  nameGroup: number,
-  followChar: '(' | '=',
-): { name: string; openParenOnStartLine: number } | null {
-  const firstLine = codeLines[startIdx]!;
-  const trimmed = firstLine.trim();
-  const match = prefixRe.exec(trimmed);
-  if (!match) return null;
-  const name = match[nameGroup]!;
-
-  const lineOffset = firstLine.indexOf(trimmed);
-  const afterMatchOnFirst = trimmed.slice(match[0].length);
-  const afterTrimmed = afterMatchOnFirst.trimStart();
-
-  if (!afterTrimmed.startsWith('<')) {
-    if (followChar === '(') {
-      if (!afterTrimmed.startsWith('(')) return null;
-      const openCol = lineOffset + match[0].length + afterMatchOnFirst.indexOf('(');
-      return { name, openParenOnStartLine: openCol };
-    }
-    if (!afterTrimmed.startsWith('=') || afterTrimmed.startsWith('==') || afterTrimmed.startsWith('=>')) {
-      return null;
-    }
-    return { name, openParenOnStartLine: -1 };
-  }
-
-  const limit = Math.min(codeLines.length, startIdx + MAX_ARROW_HEADER_LINES);
-  const joined = [afterMatchOnFirst, ...codeLines.slice(startIdx + 1, limit)].join('\n');
-  const angleStart = joined.indexOf('<');
-  const angleEnd = findBalancedClose(joined, angleStart, '<', '>');
-  if (angleEnd < 0) return null;
-
-  const rest = joined.slice(angleEnd + 1);
-  const restTrimmed = rest.trimStart();
-  if (followChar === '(') {
-    if (!restTrimmed.startsWith('(')) return null;
-    const parenPos = angleEnd + 1 + rest.indexOf('(');
-    const onFirstLine = parenPos < afterMatchOnFirst.length;
-    return {
-      name,
-      openParenOnStartLine: onFirstLine ? lineOffset + match[0].length + parenPos : -1,
-    };
-  }
-  if (!restTrimmed.startsWith('=') || restTrimmed.startsWith('==') || restTrimmed.startsWith('=>')) {
-    return null;
-  }
-  return { name, openParenOnStartLine: -1 };
-}
-
-function parseArrowHeader(maskedHeader: string): { isArrow: boolean; hasParenHeader: boolean } {
-  let header = maskedHeader.trimStart().replace(/^async\b\s*/, '');
-  if (header.startsWith('<')) {
-    const genericEnd = findBalancedClose(header, 0, '<', '>');
-    if (genericEnd < 0) return { isArrow: false, hasParenHeader: false };
-    header = header.slice(genericEnd + 1).trimStart();
-  }
-  if (!header.startsWith('(')) {
-    return { isArrow: /^[A-Za-z_$][\w$]*\s*=>/.test(header), hasParenHeader: false };
-  }
-  const parenEnd = findBalancedClose(header, 0, '(', ')');
-  if (parenEnd < 0) return { isArrow: false, hasParenHeader: false };
-  const suffix = header.slice(parenEnd + 1).trimStart();
-  if (suffix.startsWith('=>')) return { isArrow: true, hasParenHeader: true };
-  if (!suffix.startsWith(':')) return { isArrow: false, hasParenHeader: false };
-
-  let parenDepth = 0;
-  let braceDepth = 0;
-  let bracketDepth = 0;
-  let angleDepth = 0;
-  for (let i = 1; i < suffix.length; i++) {
-    const ch = suffix[i]!;
-    const next = suffix[i + 1] ?? '';
-    const prev = suffix[i - 1] ?? '';
-    if (ch === '=' && next === '>') {
-      if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0 && angleDepth === 0) {
-        return { isArrow: true, hasParenHeader: true };
-      }
-      i++;
+    if (c === 47 && text.charCodeAt(i + 1) === 47) {
+      i += 2;
+      while (i < text.length && text.charCodeAt(i) !== 10) i++;
       continue;
     }
-    if (ch === '(') parenDepth++;
-    else if (ch === ')' && parenDepth > 0) parenDepth--;
-    else if (ch === '{') braceDepth++;
-    else if (ch === '}' && braceDepth > 0) braceDepth--;
-    else if (ch === '[') bracketDepth++;
-    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
-    else if (ch === '<') angleDepth++;
-    else if (ch === '>' && angleDepth > 0) angleDepth--;
-    else if (
-      parenDepth === 0 && braceDepth === 0 && bracketDepth === 0 && angleDepth === 0
-      && (ch === ';' || (ch === '=' && next !== '=' && prev !== '!' && prev !== '<' && prev !== '>' && prev !== '='))
-    ) {
-      return { isArrow: false, hasParenHeader: false };
-    }
-  }
-  return { isArrow: false, hasParenHeader: false };
-}
-
-function collectArrowHeaderText(codeLines: string[], startIdx: number, rhsTrimmed: string): string {
-  const canStartCallable = (text: string): boolean =>
-    /^(?:async\b|[<(]|function\b|[A-Za-z_$][\w$]*\s*(?:=>|$))/.test(text);
-
-  if (rhsTrimmed.length > 0 && !canStartCallable(rhsTrimmed)) {
-    return rhsTrimmed;
-  }
-  const chunks = [rhsTrimmed];
-  const limit = Math.min(codeLines.length, startIdx + MAX_ARROW_HEADER_LINES);
-  let sawFirstToken = rhsTrimmed.length > 0;
-  for (let j = startIdx + 1; j < limit; j++) {
-    const joined = chunks.join('\n');
-    if (sawFirstToken && parseArrowHeader(joined).isArrow) return joined;
-    const nextLine = codeLines[j]!;
-    const nextTrimmed = nextLine.trim();
-    if (!nextTrimmed) {
-      chunks.push('');
-      continue;
-    }
-    if (!sawFirstToken) {
-      sawFirstToken = true;
-      if (!canStartCallable(nextTrimmed)) return nextTrimmed;
-    }
-    chunks.push(nextLine);
-    const candidate = chunks.join('\n');
-    if (parseArrowHeader(candidate).isArrow || /^(?:async\s+)?function\b/.test(candidate.trimStart())) {
-      return candidate;
-    }
-  }
-  return chunks.join('\n');
-}
-
-/**
- * Single cross-line TS/JS lexical pass that masks comment, string, template-text, and regex
- * contents to spaces while preserving exact 1:1 line/column offsets, literal delimiters,
- * and `${...}` template interpolation code (masked as ` (` .. `)` so interpolations never
- * trip brace block tracking).
- */
-function maskTsJsLines(lines: string[]): MaskedTsJsFile {
-  let blockComment = false;
-  let quote: '"' | "'" | '`' | null = null;
-  const templateBraceStack: number[] = [];
-  let canEndExpression = false;
-  let lastWord = '';
-  let lastWordAfterDot = false;
-  let lastNonSpaceWasDot = false;
-  const parenControlStack: boolean[] = [];
-  const openTemplateAtEnd: boolean[] = [];
-
-  const codeLines = lines.map((line) => {
-    let masked = '';
-    let regex = false;
-    let regexClass = false;
-    let endedWithEscape = false;
-
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i]!;
-      const next = line[i + 1] ?? '';
-
-      if (blockComment) {
-        masked += ' ';
-        if (ch === '*' && next === '/') {
-          masked += ' ';
-          i++;
-          blockComment = false;
-        }
-        continue;
-      }
-
-      if (regex) {
-        if (ch === '\\') {
-          masked += ' ';
-          if (i + 1 < line.length) {
-            masked += ' ';
-            i++;
-          }
-          continue;
-        }
-        if (ch === '[') {
-          regexClass = true;
-          masked += ' ';
-          continue;
-        }
-        if (ch === ']') {
-          regexClass = false;
-          masked += ' ';
-          continue;
-        }
-        if (ch === '/' && !regexClass) {
-          regex = false;
-          masked += '\'';
-          canEndExpression = true;
-          lastWord = '';
-          lastWordAfterDot = false;
-          lastNonSpaceWasDot = false;
-          continue;
-        }
-        masked += ' ';
-        continue;
-      }
-
-      if (quote) {
-        if (ch === '\\') {
-          masked += ' ';
-          if (i + 1 < line.length) {
-            masked += ' ';
-            i++;
-          } else {
-            endedWithEscape = true;
-          }
-          continue;
-        }
-        if (quote === '`' && ch === '$' && next === '{') {
-          masked += ' (';
-          i++;
-          templateBraceStack.push(0);
-          quote = null;
-          canEndExpression = false;
-          lastWord = '';
-          lastWordAfterDot = false;
-          lastNonSpaceWasDot = false;
-          continue;
-        }
-        if (ch === quote) {
-          masked += quote;
-          quote = null;
-          canEndExpression = true;
-          lastWord = '';
-          lastWordAfterDot = false;
-          lastNonSpaceWasDot = false;
-          continue;
-        }
-        masked += ' ';
-        continue;
-      }
-
-      if (ch === '/' && next === '/') {
-        masked += ' '.repeat(line.length - i);
-        break;
-      }
-      if (ch === '/' && next === '*') {
-        masked += '  ';
-        i++;
-        blockComment = true;
-        continue;
-      }
-
-      if (templateBraceStack.length > 0) {
-        if (ch === '{') {
-          templateBraceStack[templateBraceStack.length - 1]!++;
-          masked += '{';
-          canEndExpression = false;
-          lastWord = '';
-          lastWordAfterDot = false;
-          lastNonSpaceWasDot = false;
-          continue;
-        }
-        if (ch === '}') {
-          const top = templateBraceStack[templateBraceStack.length - 1]!;
-          if (top === 0) {
-            templateBraceStack.pop();
-            quote = '`';
-            masked += ')';
-            continue;
-          }
-          templateBraceStack[templateBraceStack.length - 1] = top - 1;
-          masked += '}';
-          canEndExpression = false;
-          lastWord = '';
-          lastWordAfterDot = false;
-          lastNonSpaceWasDot = false;
-          continue;
-        }
-      }
-
-      if (ch === '"' || ch === "'" || ch === '`') {
-        quote = ch;
-        masked += ch;
-        canEndExpression = true;
-        lastWord = '';
-        lastWordAfterDot = false;
-        lastNonSpaceWasDot = false;
-        continue;
-      }
-
-      if (ch === '/') {
-        if (!canEndExpression) {
-          regex = true;
-          regexClass = false;
-          masked += '\'';
-          canEndExpression = true;
-          lastWord = '';
-          lastWordAfterDot = false;
-          lastNonSpaceWasDot = false;
-          continue;
-        }
-        masked += '/';
-        canEndExpression = false;
-        lastWord = '';
-        lastWordAfterDot = false;
-        lastNonSpaceWasDot = false;
-        continue;
-      }
-
-      if (/[A-Za-z_$]/.test(ch)) {
-        let end = i + 1;
-        while (end < line.length && /[A-Za-z0-9_$]/.test(line[end]!)) end++;
-        const word = line.slice(i, end);
-        masked += word;
-        lastWordAfterDot = lastNonSpaceWasDot;
-        lastWord = word;
-        lastNonSpaceWasDot = false;
-        canEndExpression = lastWordAfterDot || !REGEX_PREFIX_KEYWORDS.has(word);
-        i = end - 1;
-        continue;
-      }
-
-      if (/[0-9]/.test(ch)) {
-        masked += ch;
-        canEndExpression = true;
-        lastWord = '';
-        lastWordAfterDot = false;
-        lastNonSpaceWasDot = false;
-        continue;
-      }
-
-      if ((ch === '+' || ch === '-') && next === ch) {
-        masked += ch + next;
-        i++;
-        lastWord = '';
-        lastWordAfterDot = false;
-        lastNonSpaceWasDot = false;
-        continue;
-      }
-
-      if (ch === '(') {
-        parenControlStack.push(!lastWordAfterDot && CONTROL_HEADER_KEYWORDS.has(lastWord));
-        masked += '(';
-        canEndExpression = false;
-        lastWord = '';
-        lastWordAfterDot = false;
-        lastNonSpaceWasDot = false;
-        continue;
-      }
-
-      if (ch === ')') {
-        const wasControl = parenControlStack.pop() ?? false;
-        masked += ')';
-        canEndExpression = !wasControl;
-        lastWord = '';
-        lastWordAfterDot = false;
-        lastNonSpaceWasDot = false;
-        continue;
-      }
-
-      if (ch === ']') {
-        masked += ']';
-        canEndExpression = true;
-        lastWord = '';
-        lastWordAfterDot = false;
-        lastNonSpaceWasDot = false;
-        continue;
-      }
-
-      if (ch === '}') {
-        masked += '}';
-        canEndExpression = false;
-        lastWord = '';
-        lastWordAfterDot = false;
-        lastNonSpaceWasDot = false;
-        continue;
-      }
-
-      if (ch === '!') {
-        masked += '!';
-        if (next === '=') canEndExpression = false;
-        lastWord = '';
-        lastWordAfterDot = false;
-        lastNonSpaceWasDot = false;
-        continue;
-      }
-
-      if (ch === '.') {
-        masked += '.';
-        canEndExpression = false;
-        lastWord = '';
-        lastWordAfterDot = false;
-        lastNonSpaceWasDot = true;
-        continue;
-      }
-
-      masked += ch;
-      if (!/\s/.test(ch)) {
-        canEndExpression = false;
-        lastWord = '';
-        lastWordAfterDot = false;
-        lastNonSpaceWasDot = false;
-      }
-    }
-
-    if ((quote === '"' || quote === "'") && !endedWithEscape) {
-      quote = null;
-    }
-    openTemplateAtEnd.push(quote === '`');
-    return masked;
-  });
-
-  return { codeLines, openTemplateAtEnd };
-}
-
-function findTsJsBlockEnd(
-  maskedFile: MaskedTsJsFile,
-  startIdx: number,
-  opts: TsJsBlockScanOptions = {},
-): TsJsBlockScanResult {
-  const { codeLines, openTemplateAtEnd } = maskedFile;
-  let braceDepth = 0;
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  let angleDepth = 0;
-  let typeBraceDepth = 0;
-  let seenOpenBrace = false;
-  let seenParamOpen = false;
-  let seenParamClose = !opts.expectParenHeader;
-  let inReturnType = false;
-  let seenArrow = !opts.isArrowFunction;
-  let braceBodyAllowed = opts.braceBodyAllowed ?? true;
-  let awaitingArrowBodyFirstToken = !opts.isArrowFunction && Boolean(opts.expectConciseBodyStart);
-  const isTypeOnlyScan = Boolean(opts.skipHeaderGenerics && opts.braceBodyAllowed === false);
-  let lastToken = '';
-  let lastWord = '';
-  let lastNonEmptyTrimmed = '';
-  let bodyOpenLine = startIdx + 1;
-  let bodyOpenCol = -1;
-  let arrowLine = startIdx + 1;
-  let arrowCol = -1;
-
-  for (let i = startIdx; i < codeLines.length; i++) {
-    const line = codeLines[i]!;
-    const initialCol = i === startIdx ? (opts.startCol ?? 0) : 0;
-
-    for (let c = initialCol; c < line.length; c++) {
-      const ch = line[c]!;
-      const next = line[c + 1] ?? '';
-
-      if (/\s/.test(ch)) continue;
-
-      if (awaitingArrowBodyFirstToken) {
-        awaitingArrowBodyFirstToken = false;
-        if (ch !== '{') {
-          braceBodyAllowed = false;
-        }
-      }
-
-      if (angleDepth > 0) {
-        if (ch === '=' && next === '>') {
-          c++;
-          continue;
-        }
-        if (ch === '<') angleDepth++;
-        else if (ch === '>') angleDepth--;
-        continue;
-      }
-
-      if (
-        ch === '<'
-        && ((opts.expectParenHeader && !seenParamOpen) || (opts.skipHeaderGenerics && !seenOpenBrace))
-        && !seenOpenBrace
-        && parenDepth === 0
-        && bracketDepth === 0
-        && braceDepth === 0
-      ) {
-        angleDepth = 1;
-        continue;
-      }
-
-      if (typeBraceDepth > 0) {
-        if (ch === '{') {
-          typeBraceDepth++;
-        } else if (ch === '}') {
-          typeBraceDepth--;
-          if (typeBraceDepth === 0) {
-            lastToken = '}';
-            lastWord = '';
-          }
-        }
-        continue;
-      }
-
-      if (ch === '=' && next === '>') {
-        if (opts.isArrowFunction && !seenArrow && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
-          seenArrow = true;
-          inReturnType = false;
-          arrowLine = i + 1;
-          arrowCol = c;
-          awaitingArrowBodyFirstToken = true;
-        }
-        lastToken = '=>';
-        lastWord = '';
-        c++;
-        continue;
-      }
-
-      if (ch === '(') {
-        if (opts.expectParenHeader && !seenParamClose && parenDepth === 0 && bracketDepth === 0) {
-          seenParamOpen = true;
-        }
-        parenDepth++;
-        lastToken = '(';
-        lastWord = '';
-        continue;
-      }
-      if (ch === ')') {
-        if (parenDepth === 0) {
-          if (opts.stopAtExpressionBoundary && !seenOpenBrace && braceDepth === 0 && bracketDepth === 0) {
-            return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
-          }
-          lastToken = ')';
-          lastWord = '';
-          continue;
-        }
-        parenDepth--;
-        if (opts.expectParenHeader && seenParamOpen && !seenParamClose && parenDepth === 0 && bracketDepth === 0) {
-          seenParamClose = true;
-        }
-        lastToken = ')';
-        lastWord = '';
-        continue;
-      }
-
-      if (ch === '[') {
-        bracketDepth++;
-        lastToken = '[';
-        lastWord = '';
-        continue;
-      }
-      if (ch === ']') {
-        if (bracketDepth === 0) {
-          if (opts.stopAtExpressionBoundary && !seenOpenBrace && braceDepth === 0 && parenDepth === 0) {
-            return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
-          }
-          lastToken = ']';
-          lastWord = '';
-          continue;
-        }
-        bracketDepth--;
-        lastToken = ']';
-        lastWord = '';
-        continue;
-      }
-
-      if (ch === ',' && opts.stopAtExpressionBoundary && !seenOpenBrace && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-        return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
-      }
-
-      if (ch === ':' && opts.expectParenHeader && seenParamClose && !seenOpenBrace && parenDepth === 0 && bracketDepth === 0) {
-        inReturnType = true;
-        lastToken = ':';
-        lastWord = '';
-        continue;
-      }
-
-      if (ch === '{') {
-        if (parenDepth > 0 || bracketDepth > 0 || (opts.expectParenHeader && !seenParamClose)) {
-          lastToken = '{';
-          lastWord = '';
-          continue;
-        }
-        if (opts.isArrowFunction && !seenArrow) {
-          typeBraceDepth = 1;
-          lastToken = '{';
-          lastWord = '';
-          continue;
-        }
-        if (
-          opts.expectParenHeader && !opts.isArrowFunction && !seenOpenBrace && inReturnType
-          && (TYPE_PREFIX_TOKENS.has(lastToken) || lastToken === '=>' || RETURN_TYPE_PREFIX_KEYWORDS.has(lastWord))
-        ) {
-          typeBraceDepth = 1;
-          lastToken = '{';
-          lastWord = '';
-          continue;
-        }
-        if (braceBodyAllowed && !seenOpenBrace) {
-          seenOpenBrace = true;
-          inReturnType = false;
-          bodyOpenLine = i + 1;
-          bodyOpenCol = c;
-        }
-        braceDepth++;
-        lastToken = '{';
-        lastWord = '';
-        continue;
-      }
-
-      if (ch === '}') {
-        if (parenDepth > 0 || bracketDepth > 0 || (opts.expectParenHeader && !seenParamClose)) {
-          lastToken = '}';
-          lastWord = '';
-          continue;
-        }
-        if (braceDepth === 0 && opts.stopAtExpressionBoundary && !seenOpenBrace) {
-          return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
-        }
-        if (braceDepth > 0) {
-          braceDepth--;
-          if (seenOpenBrace && braceDepth === 0) {
-            return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
-          }
-        }
-        lastToken = '}';
-        lastWord = '';
-        continue;
-      }
-
-      if (ch === ';' && !seenOpenBrace && braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-        return { endLine: i + 1, endCol: c, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
-      }
-
-      if (/[A-Za-z_$]/.test(ch)) {
-        let end = c + 1;
-        while (end < line.length && /[A-Za-z0-9_$]/.test(line[end]!)) end++;
-        lastWord = line.slice(c, end);
-        lastToken = 'word';
-        c = end - 1;
-        continue;
-      }
-
-      lastToken = ch;
-      lastWord = '';
-    }
-
-    const trimmed = line.trim();
-    if (trimmed.length > 0) {
-      lastNonEmptyTrimmed = trimmed;
-    }
-
-    if (
-      !seenOpenBrace
-      && braceDepth === 0
-      && parenDepth === 0
-      && bracketDepth === 0
-      && angleDepth === 0
-      && typeBraceDepth === 0
-      && !openTemplateAtEnd[i]
-    ) {
-      if ((opts.expectParenHeader && !seenParamClose) || (opts.isArrowFunction && !seenArrow)) {
-        continue;
-      }
-      let nextNonEmpty = '';
-      for (let k = i + 1; k < codeLines.length; k++) {
-        const candidate = codeLines[k]!.trim();
-        if (candidate.length > 0) {
-          nextNonEmpty = candidate;
-          break;
-        }
-      }
-      if (trimmed.length === 0) {
-        if (opts.stopAtExpressionBoundary && /^[)\]},]/.test(nextNonEmpty) && !lineRequiresContinuation(lastNonEmptyTrimmed, '', isTypeOnlyScan)) {
-          return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
-        }
-        if (lineRequiresContinuation(lastNonEmptyTrimmed, nextNonEmpty, isTypeOnlyScan) || (braceBodyAllowed && nextNonEmpty.startsWith('{'))) {
-          continue;
-        }
-        return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
-      }
-      if (opts.stopAtExpressionBoundary && /^[)\]},]/.test(nextNonEmpty)) {
-        return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
-      }
-      const continues =
-        lineRequiresContinuation(trimmed, nextNonEmpty, isTypeOnlyScan)
-        || (braceBodyAllowed && nextNonEmpty.startsWith('{'));
-      if (!continues && (i > startIdx || !trimmed.endsWith('{'))) {
-        return { endLine: i + 1, endCol: line.length, bodyOpenLine, bodyOpenCol, arrowLine, arrowCol };
-      }
-    }
-  }
-
-  return {
-    endLine: codeLines.length,
-    endCol: (codeLines[codeLines.length - 1] ?? '').length,
-    bodyOpenLine,
-    bodyOpenCol,
-    arrowLine,
-    arrowCol,
-  };
-}
-
-function extractBalancedParamSig(rawLine: string, maskedLine: string, openParenCol: number): string {
-  if (openParenCol < 0 || maskedLine[openParenCol] !== '(') return '(...)';
-  const closeCol = findBalancedClose(maskedLine, openParenCol, '(', ')');
-  return closeCol >= 0 ? rawLine.slice(openParenCol, closeCol + 1) : '(...)';
-}
-
-function splitTopLevelLineSegments(maskedLine: string, baseOffset = 0): LineSegment[] {
-  const segments: LineSegment[] = [];
-  let parenDepth = 0;
-  let braceDepth = 0;
-  let bracketDepth = 0;
-  let segStart = 0;
-
-  const pushSlice = (from: number, to: number): void => {
-    const raw = maskedLine.slice(from, to);
-    const trimmed = raw.trim();
-    if (!trimmed) return;
-    const lead = raw.indexOf(trimmed);
-    segments.push({ text: trimmed, startCol: baseOffset + from + lead });
-  };
-
-  for (let i = 0; i < maskedLine.length; i++) {
-    const ch = maskedLine[i]!;
-    if (ch === '(') parenDepth++;
-    else if (ch === ')' && parenDepth > 0) parenDepth--;
-    else if (ch === '[') bracketDepth++;
-    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
-    else if (ch === '{') braceDepth++;
-    else if (ch === '}') {
-      if (braceDepth > 0) braceDepth--;
-      if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
-        const rest = maskedLine.slice(i + 1).trimStart();
-        const nextWord = /^([A-Za-z_$][\w$]*)/.exec(rest)?.[1] ?? '';
-        if (rest && !/^[;,)\]?:.]/.test(rest) && !TS_CONTINUATION_TAIL_KEYWORDS.has(nextWord)) {
-          pushSlice(segStart, i + 1);
-          segStart = i + 1;
-        }
-      }
-    } else if (ch === ';' && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
-      pushSlice(segStart, i + 1);
-      segStart = i + 1;
-    }
-  }
-  pushSlice(segStart, maskedLine.length);
-  return segments;
-}
-
-function extractDeclarationInSegment(segment: string, parentKind?: string): SegmentDeclaration | null {
-  const cls = TS_CLASS_PREFIX_RE.exec(segment);
-  if (cls) {
-    return { name: cls[1]!, kind: 'class', hasParen: false, isArrow: false };
-  }
-
-  const fn = matchDeclarationWithGenerics([segment], 0, TS_FUNCTION_PREFIX_RE, 2, '(');
-  if (fn) {
-    return { name: fn.name, kind: 'callable', hasParen: true, isArrow: false };
-  }
-
-  const varMatch = /^(?:export\s+(?:default\s+)?)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(segment);
-  if (varMatch) {
-    const afterName = segment.slice(varMatch[0].length);
-    const eqIdx = findTopLevelAssignmentIndex(afterName);
-    if (eqIdx !== -1) {
-      const rhs = afterName.slice(eqIdx + 1).trimStart();
-      const arrow = parseArrowHeader(rhs);
-      if (arrow.isArrow) {
-        return { name: varMatch[1]!, kind: 'callable', hasParen: arrow.hasParenHeader, isArrow: true };
-      }
-      if (/^(?:async\s+)?function\b/.test(rhs)) {
-        return { name: varMatch[1]!, kind: 'callable', hasParen: true, isArrow: false };
-      }
-    }
-  }
-
-  if (parentKind === 'class') {
-    const method = matchDeclarationWithGenerics([segment], 0, TS_METHOD_PREFIX_RE, 2, '(');
-    if (method && !CONTROL_FLOW_KEYWORDS.has(method.name)) {
-      return { name: method.name, kind: 'callable', hasParen: true, isArrow: false };
-    }
-    const field = TS_CLASS_FIELD_RE.exec(segment);
-    if (field) {
-      const afterName = segment.slice(field[0].length);
-      const eqIdx = findTopLevelAssignmentIndex(afterName);
-      if (eqIdx !== -1) {
-        const rhs = afterName.slice(eqIdx + 1).trimStart();
-        const arrow = parseArrowHeader(rhs);
-        if (arrow.isArrow) {
-          return { name: field[1]!, kind: 'callable', hasParen: arrow.hasParenHeader, isArrow: true };
-        }
-        if (/^(?:async\s+)?function\b/.test(rhs)) {
-          return { name: field[1]!, kind: 'callable', hasParen: true, isArrow: false };
-        }
-      }
-    }
-  }
-
-  return null;
-}
-
-function hasUnmatchedTernaryBeforeColon(beforeColon: string): boolean {
-  let parenDepth = 0;
-  let braceDepth = 0;
-  let bracketDepth = 0;
-  let ternaryDepth = 0;
-  for (let k = 0; k < beforeColon.length; k++) {
-    const ch = beforeColon[k]!;
-    if (ch === '(') parenDepth++;
-    else if (ch === ')' && parenDepth > 0) parenDepth--;
-    else if (ch === '{') braceDepth++;
-    else if (ch === '}' && braceDepth > 0) braceDepth--;
-    else if (ch === '[') bracketDepth++;
-    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
-    else if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
-      if (ch === '?') {
-        const prev = k > 0 ? beforeColon[k - 1]! : '';
-        const next = beforeColon[k + 1] ?? '';
-        const afterSpace = beforeColon.slice(k + 1).trimStart();
-        if (prev !== '?' && next !== '?' && next !== '.' && !afterSpace.startsWith(':')) {
-          ternaryDepth++;
-        }
-      } else if (ch === ':' && ternaryDepth > 0) {
-        ternaryDepth--;
-      }
-    }
-  }
-  return ternaryDepth > 0;
-}
-
-function isReturnTypeHeaderColon(before: string): boolean {
-  if (!/\)\s*:\s*$/.test(before)) return false;
-  const colonIdx = before.lastIndexOf(':');
-  const head = before.slice(0, colonIdx).trimEnd();
-  if (hasUnmatchedTernaryBeforeColon(head)) return false;
-
-  const closeParenIdx = head.length - 1;
-  if (closeParenIdx < 0 || head[closeParenIdx] !== ')') return false;
-  let depth = 0;
-  let openParenIdx = -1;
-  for (let j = closeParenIdx; j >= 0; j--) {
-    if (head[j] === ')') depth++;
-    else if (head[j] === '(') {
-      depth--;
-      if (depth === 0) {
-        openParenIdx = j;
-        break;
-      }
-    }
-  }
-  if (openParenIdx <= 0) return false;
-
-  let left = head.slice(0, openParenIdx).trimEnd();
-  if (left.endsWith('>')) {
-    let angle = 0;
-    let openAngle = -1;
-    for (let j = left.length - 1; j >= 0; j--) {
-      if (left[j] === '>' && j > 0 && left[j - 1] === '=') {
-        j--;
-        continue;
-      }
-      if (left[j] === '>') angle++;
-      else if (left[j] === '<') {
-        angle--;
-        if (angle === 0) {
-          openAngle = j;
-          break;
-        }
-      }
-    }
-    if (openAngle >= 0) left = left.slice(0, openAngle).trimEnd();
-  }
-
-  const nameMatch = /([A-Za-z_$#][\w$]*)$/.exec(left);
-  if (!nameMatch) return false;
-  if (NON_METHOD_HEADER_KEYWORDS.has(nameMatch[1]!)) return false;
-  const beforeName = left.slice(0, left.length - nameMatch[1]!.length).trimEnd();
-  return !beforeName.endsWith('.');
-}
-
-function isTypePositionArrow(maskedLine: string, arrowCol: number): boolean {
-  let i = arrowCol - 1;
-  while (i >= 0 && /\s/.test(maskedLine[i]!)) i--;
-  // Every valid TS function/constructor type `(params) => R` has `)` immediately before `=>`.
-  if (i < 0 || maskedLine[i] !== ')') return false;
-
-  let paramStart = -1;
-  let parenMatchDepth = 0;
-  for (let j = i; j >= 0; j--) {
-    if (maskedLine[j] === ')') parenMatchDepth++;
-    else if (maskedLine[j] === '(') {
-      parenMatchDepth--;
-      if (parenMatchDepth === 0) {
-        paramStart = j;
-        break;
-      }
-    }
-  }
-  if (paramStart < 0) return false;
-
-  // Peel optional generic `<...>` and `new` directly preceding function-type parens, plus outer grouping `(`.
-  let prefixEnd = paramStart;
-  while (prefixEnd > 0) {
-    let k = prefixEnd - 1;
-    while (k >= 0 && /\s/.test(maskedLine[k]!)) k--;
-    if (k < 0) break;
-
-    if (maskedLine[k] === '>') {
-      let angle = 0;
-      let openAngle = -1;
-      for (let j = k; j >= 0; j--) {
-        if (maskedLine[j] === '>' && j > 0 && maskedLine[j - 1] === '=') {
-          j--;
-          continue;
-        }
-        if (maskedLine[j] === '>') angle++;
-        else if (maskedLine[j] === '<') {
-          angle--;
-          if (angle === 0) {
-            openAngle = j;
-            break;
-          }
-        }
-      }
-      if (openAngle >= 0) {
-        const beforeAngle = maskedLine.slice(0, openAngle).trimEnd();
-        if (!/[A-Za-z0-9_$)\]]$/.test(beforeAngle) || /(?<![.\w$])(?:as|satisfies|type|interface|extends|new)$/.test(beforeAngle)) {
-          prefixEnd = openAngle;
-          continue;
-        }
-      }
-      break;
-    }
-
-    if (maskedLine[k] === '(') {
-      const leftOfParen = maskedLine.slice(0, k).trimEnd();
-      const canPeelGrouping =
-        !/[A-Za-z0-9_$)\]>]$/.test(leftOfParen)
-        || /(?<![.\w$])(?:as|satisfies|type|interface|extends|infer|readonly|keyof|typeof|new)$/.test(leftOfParen);
-      if (canPeelGrouping) {
-        prefixEnd = k;
-        continue;
-      }
-      break;
-    }
-
-    const leftSlice = maskedLine.slice(0, k + 1);
-    const ctorPrefix = /(?<![.\w$])(?:abstract\s+)?new$/.exec(leftSlice);
-    if (ctorPrefix) {
-      prefixEnd = k + 1 - ctorPrefix[0].length;
+    if (c === 47 && text.charCodeAt(i + 1) === 42) {
+      i += 2;
+      while (i < text.length && !(text.charCodeAt(i) === 42 && text.charCodeAt(i + 1) === 47)) i++;
+      i = Math.min(text.length, i + 2);
       continue;
     }
     break;
   }
+  return i;
+}
 
-  const before = maskedLine.slice(0, prefixEnd).trimEnd();
-  if (/(?<![.\w$])(?:as|satisfies|type|interface)\s*$/.test(before)) return true;
-  if (/[A-Za-z0-9_$]\s*\?\s*:\s*$/.test(before)) return true;
-  if (isReturnTypeHeaderColon(before)) return true;
-  if (before.endsWith('=>')) {
-    const prevArrowCol = before.length - 2;
-    if (isTypePositionArrow(maskedLine, prevArrowCol)) return true;
+/** Decide from the tag name and what follows it whether `<` at an expression start opens JSX. */
+function opensJsxElement(text: string, at: number, closingTags: Set<string>): boolean {
+  const nameStart = at + 1;
+  if (text.charCodeAt(nameStart) === 62) return true;
+  if (!isIdentStart(text.charCodeAt(nameStart))) return false;
+  let nameEnd = nameStart;
+  while (nameEnd < text.length && isTagNamePart(text.charCodeAt(nameEnd))) nameEnd++;
+  const name = text.slice(nameStart, nameEnd);
+  const next = skipSpacesAndComments(text, nameEnd);
+  const c = text.charCodeAt(next);
+  if (c === 62) return closingTags.has(name);
+  if (c === 123 || c === 47 || c === 60) return true;
+  if (!isIdentStart(c)) return false;
+  if (name === 'const') return false;
+  if (!text.startsWith('extends', next) || isTagNamePart(text.charCodeAt(next + 7))) return true;
+  const afterExtends = text.charCodeAt(skipSpacesAndComments(text, next + 7));
+  return afterExtends === 61 || afterExtends === 62 || afterExtends === 47;
+}
+
+function newOpenBrackets(): OpenBrackets {
+  return { '(': 0, '[': 0, '{': 0 };
+}
+
+function tokenizeTsJs(text: string, jsxEnabled: boolean): Tok[] {
+  const toks: Tok[] = [];
+  const n = text.length;
+  const frames: Frame[] = [];
+  const closingTags = new Set<string>();
+  if (jsxEnabled) {
+    for (const tag of text.matchAll(/<\/\s*(?:([^\s<>/{}]+)\s*)?>/g)) closingTags.add(tag[1] ?? '');
   }
+  let openBrackets = newOpenBrackets();
+  let i = 0;
+  let line = 1;
+  let nl = false;
+  /** The previous token ends an operand, so `/` and `<` are operators. */
+  let afterOperand = false;
+  let regexBlockedUntil = 0;
+  /** Active depth of silent template-type substitutions inside JSX `<...>` type arguments. */
+  let silentDepth = 0;
 
-  // `param: (...) => ...` directly inside parentheses (not inside `{ ... }`) is a TS parameter type.
-  if (before.endsWith(':')) {
-    const stack: Array<'(' | '{'> = [];
-    for (let k = 0; k < prefixEnd; k++) {
-      const ch = maskedLine[k]!;
-      if (ch === '(' || ch === '{') stack.push(ch);
-      else if (ch === ')' && stack[stack.length - 1] === '(') stack.pop();
-      else if (ch === '}' && stack[stack.length - 1] === '{') stack.pop();
-    }
-    if (
-      stack[stack.length - 1] === '('
-      && /(?:^|[(,])\s*(?:(?:public|private|protected|readonly)\s+)*(?:\.\.\.)?(?:[A-Za-z_$][\w$]*|\{[^}]*\}|\[[^\]]*\])\s*\??\s*:\s*$/.test(before)
-    ) {
+  const push = (k: TokKind, v: string, start: number, startLine: number): number => {
+    if (silentDepth > 0) return -1;
+    toks.push({ k, v, line: startLine, endLine: line, start, end: i, nl, match: -1 });
+    nl = false;
+    return toks.length - 1;
+  };
+
+  const pushFrame = (kind: Frame['kind'], idx: number, opener: string, control: boolean, tagName: string): void => {
+    frames.push({
+      kind, idx, opener, control, outer: openBrackets, tagName, inChildren: false, angleDepth: 0, lastCode: 0,
+    });
+    if (kind !== 'bracket') openBrackets = newOpenBrackets();
+  };
+
+  const pair = (openIdx: number, closeIdx: number): void => {
+    if (openIdx >= 0 && closeIdx >= 0) toks[openIdx]!.match = closeIdx;
+  };
+
+  const skipComment = (): boolean => {
+    if (text.charCodeAt(i) !== 47) return false;
+    const second = text.charCodeAt(i + 1);
+    if (second === 47) {
+      while (i < n && text.charCodeAt(i) !== 10) i++;
       return true;
     }
-  }
-
-  // Check whether `prefixEnd` sits directly inside an unclosed generic `<...>` argument list.
-  let angleDepth = 0;
-  let braceDepth = 0;
-  let parensAfterAngle = 0;
-  for (let k = 0; k < prefixEnd; k++) {
-    const ch = maskedLine[k]!;
-    const prev = k > 0 ? maskedLine[k - 1]! : '';
-    const next = maskedLine[k + 1] ?? '';
-    if (ch === '=' && next === '>') {
-      k++;
-      continue;
-    }
-    if (ch === '{') {
-      braceDepth++;
-      continue;
-    }
-    if (ch === '}' && braceDepth > 0) {
-      braceDepth--;
-      continue;
-    }
-    if (angleDepth > 0) {
-      if (ch === '(') {
-        parensAfterAngle++;
-        continue;
+    if (second !== 42) return false;
+    i += 2;
+    while (i < n && !(text.charCodeAt(i) === 42 && text.charCodeAt(i + 1) === 47)) {
+      if (text.charCodeAt(i) === 10) {
+        line++;
+        nl = true;
       }
-      if (ch === ')') {
-        if (parensAfterAngle > 0) {
-          parensAfterAngle--;
-        } else {
-          angleDepth = 0;
-        }
-        continue;
-      }
-      if (
-        ch === ';'
-        || ch === '?'
-        || (ch === '&' && next === '&')
-        || (ch === '|' && next === '|')
-        || (ch === '=' && (next === '=' || prev === '!' || prev === '<' || prev === '>'))
-      ) {
-        angleDepth = 0;
-        parensAfterAngle = 0;
-        if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) k++;
-        continue;
-      }
+      i++;
     }
-    if (ch === '<' && next !== '=' && next !== '<' && k > 0 && /[A-Za-z0-9_$)\]]/.test(prev)) {
-      angleDepth++;
-    } else if (ch === '>' && angleDepth > 0 && parensAfterAngle === 0) {
-      angleDepth--;
-    }
-  }
-  return angleDepth > 0 && braceDepth === 0 && parensAfterAngle === 0;
-}
-
-function hasRuntimeCallbackInSlice(maskedLine: string, startCol: number): boolean {
-  let pos = startCol;
-  while (pos < maskedLine.length) {
-    const arrowIdx = maskedLine.indexOf('=>', pos);
-    const fnMatch = TS_INLINE_FUNCTION_RE.exec(maskedLine.slice(pos));
-    const fnIdx = fnMatch ? pos + fnMatch.index : -1;
-    if (arrowIdx === -1 && fnIdx === -1) return false;
-    if (fnIdx !== -1 && (arrowIdx === -1 || fnIdx < arrowIdx)) return true;
-    if (!isTypePositionArrow(maskedLine, arrowIdx)) return true;
-    pos = arrowIdx + 2;
-  }
-  return false;
-}
-
-function sliceInlineBody(
-  maskedLine: string,
-  bodyStartCol: number,
-  bodyEndCol: number,
-  isBraceBody: boolean,
-): string {
-  if (!isBraceBody) return maskedLine.slice(bodyStartCol, bodyEndCol);
-  const openCol = bodyStartCol - 1;
-  const closeCol = findBalancedClose(maskedLine, openCol, '{', '}');
-  return closeCol > openCol
-    ? maskedLine.slice(bodyStartCol, Math.min(closeCol, bodyEndCol))
-    : maskedLine.slice(bodyStartCol, bodyEndCol);
-}
-
-function hasInlineNestedDeclaration(
-  maskedLine: string,
-  bodyStartCol: number,
-  bodyEndCol: number,
-  isBraceBody: boolean,
-  parentKind: 'class' | 'callable' = 'callable',
-): boolean {
-  const inner = sliceInlineBody(maskedLine, bodyStartCol, bodyEndCol, isBraceBody);
-  return splitTopLevelLineSegments(inner, bodyStartCol)
-    .some((segment) => extractDeclarationInSegment(segment.text, parentKind) !== null);
-}
-
-function findInlineBodyStartCol(
-  maskedLine: string,
-  segStart: number,
-  segEnd: number,
-  decl: SegmentDeclaration,
-): { col: number; isBrace: boolean } | null {
-  const singleLine: MaskedTsJsFile = {
-    codeLines: [maskedLine.slice(0, segEnd)],
-    openTemplateAtEnd: [false],
+    i = Math.min(n, i + 2);
+    return true;
   };
-  const block = findTsJsBlockEnd(singleLine, 0, {
-    startCol: segStart,
-    expectParenHeader: decl.kind === 'callable' && decl.hasParen,
-    skipHeaderGenerics: decl.kind === 'class',
-    isArrowFunction: decl.isArrow,
-  });
-  if (block.bodyOpenCol >= 0) return { col: block.bodyOpenCol + 1, isBrace: true };
-  if (block.arrowCol >= 0) return { col: block.arrowCol + 2, isBrace: false };
-  return null;
-}
 
-function emitInlineBodyAmbiguities(
-  maskedLine: string,
-  bodyStartCol: number,
-  bodyEndCol: number,
-  isBraceBody: boolean,
-  lineNum: number,
-  innerDepth: number,
-  parentKind: 'class' | 'callable',
-  entries: OutlineEntry[],
-): void {
-  const inner = sliceInlineBody(maskedLine, bodyStartCol, bodyEndCol, isBraceBody);
-  for (const segment of splitTopLevelLineSegments(inner, bodyStartCol)) {
-    const nested = extractDeclarationInSegment(segment.text, parentKind);
-    if (!nested) continue;
-    entries.push({
-      kind: 'ambiguous',
-      name: nested.name,
-      startLine: lineNum,
-      endLine: lineNum,
-      depth: innerDepth,
-    });
-    const segEnd = segment.startCol + segment.text.length;
-    const nestedBody = findInlineBodyStartCol(maskedLine, segment.startCol, segEnd, nested);
-    if (nestedBody) {
-      emitInlineBodyAmbiguities(
-        maskedLine,
-        nestedBody.col,
-        segEnd,
-        nestedBody.isBrace,
-        lineNum,
-        innerDepth + 1,
-        nested.kind,
-        entries,
-      );
+  /** Advance past template text; true when it stopped at a `${` substitution. */
+  const readTemplateText = (): boolean => {
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 92) {
+        if (text.charCodeAt(i + 1) === 10) line++;
+        i = Math.min(n, i + 2);
+        continue;
+      }
+      if (c === 10) line++;
+      if (c === 96) {
+        i++;
+        return false;
+      }
+      if (c === 36 && text.charCodeAt(i + 1) === 123) {
+        i += 2;
+        return true;
+      }
+      i++;
     }
-  }
-}
+    return false;
+  };
 
-function scanRuntimeCallbacksOnLine(
-  maskedFile: MaskedTsJsFile,
-  lineIdx: number,
-  startCol: number,
-  depth: number,
-  entries: OutlineEntry[],
-  containerEndStack: Array<{ endLine: number; kind: string }>,
-): void {
-  const maskedLine = maskedFile.codeLines[lineIdx]!;
-  const lineNum = lineIdx + 1;
-  let searchCol = startCol;
-
-  while (searchCol < maskedLine.length) {
-    const arrowIdx = maskedLine.indexOf('=>', searchCol);
-    const fnMatch = TS_INLINE_FUNCTION_RE.exec(maskedLine.slice(searchCol));
-    const fnIdx = fnMatch ? searchCol + fnMatch.index : -1;
-    if (arrowIdx === -1 && fnIdx === -1) return;
-
-    const useArrow = arrowIdx !== -1 && (fnIdx === -1 || arrowIdx < fnIdx);
-    if (useArrow && isTypePositionArrow(maskedLine, arrowIdx)) {
-      searchCol = arrowIdx + 2;
-      continue;
+  const readString = (quote: number): void => {
+    i++;
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 92) {
+        const isCrLf = text.charCodeAt(i + 1) === 13 && text.charCodeAt(i + 2) === 10;
+        if (isCrLf || text.charCodeAt(i + 1) === 10) line++;
+        i = Math.min(n, i + (isCrLf ? 3 : 2));
+        continue;
+      }
+      if (c === 10) return;
+      i++;
+      if (c === quote) return;
     }
+  };
 
-    const scanStart = useArrow ? arrowIdx + 2 : fnIdx;
-    const block = findTsJsBlockEnd(maskedFile, lineIdx, {
-      startCol: scanStart,
-      expectParenHeader: !useArrow,
-      expectConciseBodyStart: useArrow,
-      stopAtExpressionBoundary: useArrow,
-    });
-    entries.push({ kind: 'anonymous', name: '', startLine: lineNum, endLine: block.endLine, depth });
-    if (block.endLine > lineNum) {
-      containerEndStack.push({ endLine: block.endLine, kind: 'anonymous' });
+  const readRegex = (): boolean => {
+    if (i < regexBlockedUntil) return false;
+    let j = i + 1;
+    let inClass = false;
+    while (j < n) {
+      const c = text.charCodeAt(j);
+      if (c === 10 || c === 13) break;
+      if (c === 92) {
+        const escaped = text.charCodeAt(j + 1);
+        if (escaped === 10 || escaped === 13) break;
+        j += 2;
+        continue;
+      }
+      if (c === 91) inClass = true;
+      else if (c === 93) inClass = false;
+      else if (c === 47 && !inClass) {
+        j++;
+        while (j < n && isIdentPart(text.charCodeAt(j))) j++;
+        i = j;
+        return true;
+      }
+      j++;
+    }
+    // One failed attempt reads the whole line, so later slashes on it are plain operators.
+    regexBlockedUntil = j;
+    return false;
+  };
+
+  const readNumber = (): void => {
+    const isHex = text.charCodeAt(i) === 48 && (text.charCodeAt(i + 1) | 32) === 120;
+    i++;
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      const isExponentSign = !isHex && (c === 43 || c === 45) && (text.charCodeAt(i - 1) | 32) === 101;
+      if (!isIdentPart(c) && c !== 46 && !isExponentSign) return;
+      i++;
+    }
+  };
+
+  const openBracket = (ch: '(' | '[' | '{', control: boolean): void => {
+    const start = i;
+    i++;
+    pushFrame('bracket', push('p', ch, start, line), ch, control, '');
+    openBrackets[ch]++;
+    afterOperand = false;
+  };
+
+  const closeBracket = (ch: string): void => {
+    const opener = ch === ')' ? '(' : ch === ']' ? '[' : '{';
+    const start = i;
+    i++;
+    const idx = push('p', ch, start, line);
+    afterOperand = ch !== '}';
+    if (openBrackets[opener] === 0) return;
+    let frame = frames.pop()!;
+    while (frame.opener !== opener) {
+      openBrackets[frame.opener as keyof OpenBrackets]--;
+      frame = frames.pop()!;
+    }
+    openBrackets[opener]--;
+    pair(frame.idx, idx);
+    if (frame.control) afterOperand = false;
+  };
+
+  const pushSilentTemplate = (): void => {
+    pushFrame('template', -1, '', false, '');
+    silentDepth++;
+    afterOperand = false;
+  };
+
+  const startTemplatePart = (k: 'tplHead' | 'tplMid', start: number, startLine: number): number => {
+    if (silentDepth > 0) {
+      pushSilentTemplate();
+      return -1;
+    }
+    const idx = push(k, '', start, startLine);
+    pushFrame('template', idx, '', false, '');
+    afterOperand = false;
+    return idx;
+  };
+
+  const continueTemplate = (frame: Frame): void => {
+    const start = i;
+    const startLine = line;
+    const silent = frame.idx < 0;
+    frames.pop();
+    openBrackets = frame.outer;
+    if (silent) silentDepth--;
+    i++;
+    if (readTemplateText()) {
+      if (silent) pushSilentTemplate();
+      else pair(frame.idx, startTemplatePart('tplMid', start, startLine));
       return;
     }
-    searchCol = Math.max(scanStart + 1, block.endCol + 1);
-  }
-}
-
-/**
- * Shared recording helper for all TS/JS callable declarations (`function`, arrow/function `const`,
- * class methods, and class arrow/function fields). Handles same-line callback ambiguity, nested
- * declarations sharing the header line, container stack pushing, and next-line advancement.
- */
-function recordCallableDeclaration(
-  maskedFile: MaskedTsJsFile,
-  lineIdx: number,
-  kind: 'function' | 'method',
-  baseName: string,
-  displayName: string,
-  block: TsJsBlockScanResult,
-  depth: number,
-  entries: OutlineEntry[],
-  containerEndStack: Array<{ endLine: number; kind: string }>,
-): number {
-  const lineNum = lineIdx + 1;
-  const isBraceBody = block.bodyOpenCol >= 0;
-  const bodyScanLine = isBraceBody ? block.bodyOpenLine : block.arrowLine;
-  const bodyScanCol = isBraceBody
-    ? block.bodyOpenCol + 1
-    : (block.arrowCol >= 0 ? block.arrowCol + 2 : -1);
-
-  if (block.endLine === lineNum) {
-    const maskedLine = maskedFile.codeLines[lineIdx]!;
-    if (
-      bodyScanCol >= 0
-      && (
-        hasRuntimeCallbackInSlice(maskedLine, bodyScanCol)
-        || hasInlineNestedDeclaration(maskedLine, bodyScanCol, maskedLine.length, isBraceBody)
-      )
-    ) {
-      entries.push({ kind: 'ambiguous', name: baseName, startLine: lineNum, endLine: lineNum, depth });
-      emitInlineBodyAmbiguities(maskedLine, bodyScanCol, maskedLine.length, isBraceBody, lineNum, depth + 1, 'callable', entries);
-      return lineIdx + 1;
+    if (!silent) {
+      pair(frame.idx, push('tplTail', '', start, startLine));
+      afterOperand = true;
     }
-    entries.push({ kind, name: displayName, startLine: lineNum, endLine: block.endLine, depth });
-    return lineIdx + 1;
-  }
+  };
 
-  entries.push({ kind, name: displayName, startLine: lineNum, endLine: block.endLine, depth });
-  containerEndStack.push({ endLine: block.endLine, kind });
+  const startElement = (isRoot: boolean): void => {
+    const start = i;
+    i++;
+    const nameStart = i;
+    while (i < n && isTagNamePart(text.charCodeAt(i))) i++;
+    const tagName = text.slice(nameStart, i);
+    pushFrame('jsx', isRoot ? push('jsx', '', start, line) : -1, '', false, tagName);
+  };
 
-  if (bodyScanCol < 0 || bodyScanLine > block.endLine) {
-    return block.endLine;
-  }
+  const finishElement = (frame: Frame): void => {
+    frames.pop();
+    openBrackets = frame.outer;
+    if (frame.idx < 0) return;
+    pair(frame.idx, push('jsxEnd', '', i - 1, line));
+    afterOperand = true;
+  };
 
-  const scanLineIdx = bodyScanLine - 1;
-  const tailLine = maskedFile.codeLines[scanLineIdx]!;
-  const tailSlice = tailLine.slice(bodyScanCol);
-  const nestedOnHeader = splitTopLevelLineSegments(tailSlice, bodyScanCol)
-    .map((seg) => ({ seg, decl: extractDeclarationInSegment(seg.text) }))
-    .filter((item): item is { seg: LineSegment; decl: SegmentDeclaration } => item.decl !== null);
-
-  if (nestedOnHeader.length > 0) {
-    const innerDepth = containerEndStack.length;
-    for (let idx = 0; idx < nestedOnHeader.length; idx++) {
-      const { seg, decl } = nestedOnHeader[idx]!;
-      const isLast = idx === nestedOnHeader.length - 1;
-      const nestedBlock = isLast
-        ? findTsJsBlockEnd(maskedFile, scanLineIdx, {
-          startCol: seg.startCol,
-          expectParenHeader: decl.kind === 'callable' && decl.hasParen,
-          skipHeaderGenerics: decl.kind === 'class',
-          isArrowFunction: decl.isArrow,
-        })
-        : null;
-      const nestedEnd = nestedBlock ? nestedBlock.endLine : bodyScanLine;
-      entries.push({
-        kind: 'ambiguous',
-        name: decl.name,
-        startLine: bodyScanLine,
-        endLine: decl.kind === 'class' && nestedEnd > bodyScanLine ? bodyScanLine : nestedEnd,
-        depth: innerDepth,
-      });
-      if (!isLast || nestedEnd === bodyScanLine) {
-        const segEnd = seg.startCol + seg.text.length;
-        const nestedBody = nestedBlock
-          ? (nestedBlock.bodyOpenCol >= 0
-            ? { col: nestedBlock.bodyOpenCol + 1, isBrace: true }
-            : nestedBlock.arrowCol >= 0
-              ? { col: nestedBlock.arrowCol + 2, isBrace: false }
-              : null)
-          : findInlineBodyStartCol(tailLine, seg.startCol, segEnd, decl);
-        if (nestedBody) {
-          emitInlineBodyAmbiguities(
-            tailLine,
-            nestedBody.col,
-            segEnd,
-            nestedBody.isBrace,
-            bodyScanLine,
-            innerDepth + 1,
-            decl.kind,
-            entries,
-          );
+  const readOpeningTag = (frame: Frame, c: number): void => {
+    if (c === 34 || c === 39) {
+      if (frame.angleDepth > 0) {
+        // Inside `<...>` type arguments, string literals follow normal JS/TS escape rules.
+        readString(c);
+      } else {
+        // Attribute strings are raw: they may span lines and have no escapes.
+        i++;
+        while (i < n && text.charCodeAt(i) !== c) {
+          if (text.charCodeAt(i) === 10) line++;
+          i++;
         }
-      } else if (nestedBlock && nestedEnd > bodyScanLine) {
-        containerEndStack.push({ endLine: nestedEnd, kind: decl.kind === 'class' ? 'class' : 'ambiguous' });
+        i = Math.min(n, i + 1);
       }
+      frame.lastCode = c;
+      return;
     }
-    return bodyScanLine;
+    if (c === 96 && frame.angleDepth > 0) {
+      // Reuse the tokenizer's template path so nested templates, strings and comments balance `{}` and `>`.
+      i++;
+      if (readTemplateText()) pushSilentTemplate();
+      frame.lastCode = c;
+      return;
+    }
+    if (skipComment()) return;
+    if (c === 60) {
+      if (frame.angleDepth === 0 && frame.lastCode === 61) {
+        frame.lastCode = c;
+        startElement(false);
+        return;
+      }
+      frame.angleDepth++;
+    } else if (c === 62 && frame.angleDepth > 0) {
+      if (frame.lastCode !== 61) frame.angleDepth--;
+    } else if (c === 62) {
+      i++;
+      if (frame.lastCode !== 47 && closingTags.has(frame.tagName)) frame.inChildren = true;
+      else finishElement(frame);
+      return;
+    } else if (c === 123 && frame.angleDepth === 0) {
+      frame.lastCode = c;
+      openBracket('{', false);
+      return;
+    }
+    if (c !== 32 && c !== 9 && c !== 13) frame.lastCode = c;
+    i++;
+  };
+
+  const readChildren = (frame: Frame, c: number): void => {
+    if (c === 123) {
+      openBracket('{', false);
+      return;
+    }
+    if (c !== 60) {
+      i++;
+      return;
+    }
+    const next = text.charCodeAt(i + 1);
+    if (next === 47) {
+      while (i < n && text.charCodeAt(i) !== 62) {
+        if (text.charCodeAt(i) === 10) line++;
+        i++;
+      }
+      i = Math.min(n, i + 1);
+      finishElement(frame);
+      return;
+    }
+    if (next === 62 || isIdentStart(next)) startElement(false);
+    else i++;
+  };
+
+  const readPunctuator = (): void => {
+    const start = i;
+    let punct = text[i]!;
+    const three = text.slice(i, i + 3);
+    const two = text.slice(i, i + 2);
+    if (PUNCT3.has(three)) punct = three;
+    else if (PUNCT2.has(two) && !(two === '?.' && isDigit(text.charCodeAt(i + 2)))) punct = two;
+    // `!`, `++` and `--` right after an operand are postfix and leave it an operand.
+    const isPostfix = (punct === '!' || punct === '++' || punct === '--') && afterOperand && !nl;
+    i += punct.length;
+    push('p', punct, start, line);
+    afterOperand = isPostfix;
+  };
+
+  const readCode = (c: number): void => {
+    const start = i;
+    const startLine = line;
+    const prev = silentDepth === 0 ? toks[toks.length - 1] : undefined;
+
+    if (isIdentStart(c) || (c === 35 && isIdentStart(text.charCodeAt(i + 1)))) {
+      i++;
+      while (i < n && isIdentPart(text.charCodeAt(i))) i++;
+      const v = text.slice(start, i);
+      push('id', v, start, startLine);
+      const isMemberName = prev !== undefined && (prev.v === '.' || prev.v === '?.');
+      afterOperand = isMemberName || !REGEX_PREFIX_KEYWORDS.has(v);
+      return;
+    }
+    if (isDigit(c) || (c === 46 && isDigit(text.charCodeAt(i + 1)))) {
+      readNumber();
+      push('num', '', start, startLine);
+      afterOperand = true;
+      return;
+    }
+    if (c === 34 || c === 39) {
+      readString(c);
+      push('str', '', start, startLine);
+      afterOperand = true;
+      return;
+    }
+    if (c === 96) {
+      i++;
+      if (readTemplateText()) {
+        startTemplatePart('tplHead', start, startLine);
+        return;
+      }
+      push('tpl', '', start, startLine);
+      afterOperand = true;
+      return;
+    }
+    if (c === 47 && !afterOperand && readRegex()) {
+      push('re', '', start, startLine);
+      afterOperand = true;
+      return;
+    }
+    if (c === 60 && jsxEnabled && silentDepth === 0 && !afterOperand && opensJsxElement(text, i, closingTags)) {
+      startElement(true);
+      return;
+    }
+    const ch = text[i]!;
+    if (ch === '(' || ch === '[' || ch === '{') {
+      openBracket(ch, ch === '(' && silentDepth === 0 && isControlHead(toks));
+      return;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      const frame = frames[frames.length - 1];
+      if (ch === '}' && frame !== undefined && frame.kind === 'template') continueTemplate(frame);
+      else closeBracket(ch);
+      return;
+    }
+    readPunctuator();
+  };
+
+  if (text.charCodeAt(0) === 0xfeff) i = 1;
+  if (text.startsWith('#!', i)) {
+    while (i < n && text.charCodeAt(i) !== 10) i++;
   }
 
-  scanRuntimeCallbacksOnLine(
-    maskedFile,
-    scanLineIdx,
-    bodyScanCol,
-    containerEndStack.length,
-    entries,
-    containerEndStack,
-  );
-  return bodyScanLine;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c === 10) {
+      line++;
+      nl = true;
+      i++;
+      continue;
+    }
+    const frame = frames[frames.length - 1];
+    if (frame !== undefined && frame.kind === 'jsx') {
+      if (frame.inChildren) readChildren(frame, c);
+      else readOpeningTag(frame, c);
+      continue;
+    }
+    if (c === 32 || c === 9 || c === 13 || isUnicodeSpace(c)) {
+      i++;
+      continue;
+    }
+    if (!skipComment()) readCode(c);
+  }
+  return toks;
 }
 
-/**
- * Locate the top-level assignment `=` across one or more masked TS/JS lines, skipping type
- * annotations (`(...)`, `{...}`, `[...]`, `<...>`) and `=>` / comparison operators.
- */
-function findDeclarationAssignment(
-  maskedFile: MaskedTsJsFile,
-  startIdx: number,
-  startCol: number,
-): { eqLineIdx: number; eqCol: number } | null {
-  const { codeLines, openTemplateAtEnd } = maskedFile;
-  let parenDepth = 0;
-  let braceDepth = 0;
-  let bracketDepth = 0;
-  let angleDepth = 0;
-  let lastNonEmptyTrimmed = '';
+/** True when a `(` pushed next would open an `if`/`while`/`for`/`with` head. */
+function isControlHead(toks: Tok[]): boolean {
+  const last = toks[toks.length - 1];
+  const before = toks[toks.length - 2];
+  if (last === undefined || last.k !== 'id') return false;
+  if (before !== undefined && (before.v === '.' || before.v === '?.')) return false;
+  return CONTROL_PAREN_KEYWORDS.has(last.v) || (last.v === 'await' && before !== undefined && before.v === 'for');
+}
 
-  for (let i = startIdx; i < codeLines.length; i++) {
-    const line = codeLines[i]!;
-    const initialCol = i === startIdx ? startCol : 0;
-    for (let c = initialCol; c < line.length; c++) {
-      const ch = line[c]!;
-      const prev = c > 0 ? line[c - 1]! : '';
-      const next = line[c + 1] ?? '';
+function isP(p: Parser, i: number, v: string): boolean {
+  const t = p.toks[i];
+  return t !== undefined && t.k === 'p' && t.v === v;
+}
 
-      if (ch === '=' && next === '>') {
-        c++;
+function isId(p: Parser, i: number, v: string): boolean {
+  const t = p.toks[i];
+  return t !== undefined && t.k === 'id' && t.v === v;
+}
+
+function isPairedOpen(p: Parser, i: number, v: string): boolean {
+  return isP(p, i, v) && p.toks[i]!.match > i;
+}
+
+function openRec(p: Parser, kind: string, name: string, startTok: Tok): Rec {
+  const rec: Rec = {
+    idx: p.recs.length,
+    entry: { kind, name, startLine: startTok.line, endLine: startTok.line, depth: p.scopes.length },
+    startPos: startTok.start,
+    endPos: startTok.end,
+    parent: p.scopes[p.scopes.length - 1] ?? -1,
+    headEndLine: startTok.line,
+    drop: false,
+  };
+  p.recs.push(rec);
+  return rec;
+}
+
+function closeRec(rec: Rec, lastTok: Tok): void {
+  rec.entry.endLine = Math.max(rec.entry.startLine, lastTok.endLine);
+  rec.endPos = lastTok.end;
+}
+
+/** Closing token index of the body `{...}` at this level (stepping past same-line object types), or -1 before `;`. */
+function findUnreadableBodyEnd(p: Parser, from: number, end: number): number {
+  if (p.bodyless.end === end && from < p.bodyless.stop) return -1;
+  let bodyEnd = -1;
+  let j = from;
+  while (j < end) {
+    const t = p.toks[j]!;
+    if (t.k !== 'p') {
+      j++;
+      continue;
+    }
+    if (t.v === ';' || t.v === ')' || t.v === ']' || t.v === '}') break;
+    if (t.v !== '(' && t.v !== '[' && t.v !== '{') {
+      j++;
+      continue;
+    }
+    if (t.match <= j) break;
+    j = t.match + 1;
+    if (t.v !== '{') continue;
+    bodyEnd = t.match;
+    if (j >= end || p.toks[j]!.line !== p.toks[bodyEnd]!.endLine) break;
+  }
+  if (bodyEnd < 0) p.bodyless = { end, stop: j };
+  return bodyEnd;
+}
+
+/** Turn a definition whose header cannot be read into a barrier over its body; returns the next token index. */
+function closeUnreadable(p: Parser, rec: Rec, from: number, end: number): number {
+  const last = findUnreadableBodyEnd(p, from, end);
+  if (last < 0) {
+    rec.drop = true;
+    return from + 1;
+  }
+  rec.entry.kind = 'anonymous';
+  rec.entry.name = '';
+  closeRec(rec, p.toks[last]!);
+  return last + 1;
+}
+
+/** Parameter list as written when it sits on the name's line, else `(...)`. */
+function makeSignature(p: Parser, afterName: number, end: number, nameLine: number): string {
+  const openIdx = isP(p, afterName, '<') ? skipAngle(p, afterName, end) : afterName;
+  if (!isPairedOpen(p, openIdx, '(')) return '(...)';
+  const open = p.toks[openIdx]!;
+  const close = p.toks[open.match]!;
+  return open.line === nameLine && close.line === nameLine ? p.text.slice(open.start, close.end) : '(...)';
+}
+
+/** Skip a balanced `<...>` run (type arguments or parameters); -1 when the tokens cannot be a type list. */
+function skipAngle(p: Parser, i: number, end: number): number {
+  if (!isP(p, i, '<')) return -1;
+  if (!p.angleEnds.has(i)) resolveAngles(p, i);
+  const after = p.angleEnds.get(i)!;
+  return after > end ? -1 : after;
+}
+
+/** Record the end of the `<` at `i` and of every other `<` met on the way, so no run is read twice. */
+function resolveAngles(p: Parser, i: number): void {
+  const { toks, angleEnds } = p;
+  const open: number[] = [];
+  let j = i;
+  while (j < toks.length) {
+    const t = toks[j]!;
+    if (t.k === 'tplHead') {
+      j = skipTemplateType(p, j);
+      if (j < 0) break;
+      continue;
+    }
+    if (t.k !== 'p') {
+      if (t.k !== 'id' && t.k !== 'num' && t.k !== 'str' && t.k !== 'tpl') break;
+    } else if (t.v === '<') {
+      const known = angleEnds.get(j);
+      if (known === -1) break;
+      if (known !== undefined) {
+        j = known;
         continue;
       }
-      if (ch === '(') parenDepth++;
-      else if (ch === ')' && parenDepth > 0) parenDepth--;
-      else if (ch === '{') braceDepth++;
-      else if (ch === '}' && braceDepth > 0) braceDepth--;
-      else if (ch === '[') bracketDepth++;
-      else if (ch === ']' && bracketDepth > 0) bracketDepth--;
-      else if (ch === '<' && next !== '=' && next !== '<') angleDepth++;
-      else if (ch === '>' && angleDepth > 0) angleDepth--;
-      else if (
-        ch === '='
-        && parenDepth === 0
-        && braceDepth === 0
-        && bracketDepth === 0
-        && angleDepth === 0
-        && next !== '='
-        && prev !== '='
-        && prev !== '!'
-        && prev !== '<'
-        && prev !== '>'
-      ) {
-        return { eqLineIdx: i, eqCol: c };
-      } else if (
-        ch === ';'
-        && parenDepth === 0
-        && braceDepth === 0
-        && bracketDepth === 0
-        && angleDepth === 0
-      ) {
-        return null;
-      }
-    }
-
-    const trimmed = line.trim();
-    if (trimmed.length > 0) lastNonEmptyTrimmed = trimmed;
-
-    if (
-      parenDepth === 0
-      && braceDepth === 0
-      && bracketDepth === 0
-      && angleDepth === 0
-      && !openTemplateAtEnd[i]
-    ) {
-      let nextNonEmpty = '';
-      for (let k = i + 1; k < codeLines.length; k++) {
-        const candidate = codeLines[k]!.trim();
-        if (candidate.length > 0) {
-          nextNonEmpty = candidate;
-          break;
-        }
-      }
-      const effectiveLine = trimmed.length > 0 ? trimmed : lastNonEmptyTrimmed;
-      if (!lineRequiresContinuation(effectiveLine, nextNonEmpty, true)) {
-        return null;
-      }
-    }
+      open.push(j);
+    } else if (t.v === '>') {
+      angleEnds.set(open.pop()!, j + 1);
+      if (open.length === 0) return;
+    } else if (t.v === '(' || t.v === '[' || t.v === '{') {
+      if (t.match <= j) break;
+      j = t.match;
+    } else if (!ANGLE_ALLOWED_PUNCT.has(t.v)) break;
+    j++;
   }
-  return null;
+  for (const idx of open) angleEnds.set(idx, -1);
 }
 
-function findTopLevelAssignmentIndex(text: string): number {
-  return findDeclarationAssignment({ codeLines: [text], openTemplateAtEnd: [false] }, 0, 0)?.eqCol ?? -1;
+/** Skip type arguments used in an expression; every argument must read as a type. */
+function skipTypeArguments(p: Parser, i: number, end: number): number {
+  const after = skipAngle(p, i, end);
+  if (after < 0) return -1;
+  let j = i;
+  do {
+    j = skipType(p, j + 1, end);
+  } while (j > 0 && isP(p, j, ','));
+  if (j !== after - 1) return -1;
+  const next = p.toks[after];
+  if (next === undefined || after >= end || next.nl) return after;
+  if (next.k === 'tpl' || next.k === 'tplHead') return after;
+  if (next.k === 'id') return OPERATOR_KEYWORDS.has(next.v) ? after : -1;
+  if (next.k !== 'p') return -1;
+  return ['<', '>', '=', '+', '-', '[', '{', '!', '++', '--'].includes(next.v) ? -1 : after;
+}
+
+function skipTemplateType(p: Parser, i: number): number {
+  let k = i;
+  while (k >= 0 && p.toks[k]!.k !== 'tplTail' && p.toks[k]!.k !== 'tpl') k = p.toks[k]!.match;
+  return k < 0 ? -1 : k + 1;
+}
+
+function skipTypePostfix(p: Parser, i: number): number {
+  let j = i;
+  while (isPairedOpen(p, j, '[') && !p.toks[j]!.nl) j = p.toks[j]!.match + 1;
+  return j;
+}
+
+/** Tells the parameters of `(a: A) => B` from the parenthesized type in `(): (() => void) => {`. */
+function opensParameterList(p: Parser, open: number): boolean {
+  const first = open + 1;
+  if (isP(p, first, ')') || isP(p, first, '...')) return true;
+  const t = p.toks[first]!;
+  const isPattern = isPairedOpen(p, first, '{') || isPairedOpen(p, first, '[');
+  if (t.k !== 'id' && !isPattern) return false;
+  const next = p.toks[isPattern ? t.match + 1 : first + 1]!;
+  return next.k === 'p' && [':', ',', '?', '=', ')'].includes(next.v);
+}
+
+/** `(params) => Type`, starting at the `(`. */
+function skipFunctionType(p: Parser, open: number, end: number, depth: number): number {
+  if (!isPairedOpen(p, open, '(')) return -1;
+  const arrow = p.toks[open]!.match + 1;
+  return isP(p, arrow, '=>') ? skipType(p, arrow + 1, end, depth + 1) : -1;
+}
+
+function skipConstructorType(p: Parser, i: number, end: number, depth: number): number {
+  return skipFunctionType(p, isP(p, i, '<') ? skipAngle(p, i, end) : i, end, depth);
+}
+
+function skipNamedType(p: Parser, i: number, end: number, depth: number): number {
+  let j = i + 1;
+  if (isId(p, i, 'import') && isPairedOpen(p, j, '(')) j = p.toks[j]!.match + 1;
+  while (isP(p, j, '.') && p.toks[j + 1]?.k === 'id') j += 2;
+  if (isP(p, j, '<')) {
+    j = skipAngle(p, j, end);
+    if (j < 0) return -1;
+  }
+  if (isId(p, j, 'is') && !p.toks[j]!.nl) return skipType(p, j + 1, end, depth + 1);
+  return skipTypePostfix(p, j);
+}
+
+function isTypeBlock(p: Parser, open: number): boolean {
+  const first = p.toks[open + 1];
+  if (!first || open + 1 === p.toks[open]!.match) return true;
+  if (first.k !== 'id' || !BLOCK_ONLY_KEYWORDS.has(first.v)) return true;
+  const next = p.toks[open + 2];
+  return next !== undefined && next.k === 'p' && [':', '?', '(', '<', ';', ',', '}'].includes(next.v);
+}
+
+function skipTypeUnit(p: Parser, i: number, end: number, depth: number): number {
+  const t = p.toks[i];
+  if (!t || i >= end || depth > MAX_TYPE_DEPTH) return -1;
+
+  if (t.k === 'id') {
+    if (t.v === 'abstract' && isId(p, i + 1, 'new')) return skipConstructorType(p, i + 2, end, depth);
+    if (t.v === 'new') return skipConstructorType(p, i + 1, end, depth);
+    const next = p.toks[i + 1];
+    // TypeScript allows line breaks after every prefix type operator except `asserts`; `unique` only prefixes `symbol`.
+    const startsNextDecl = next !== undefined && next.nl && next.k === 'id'
+      && HEADER_STOP_KEYWORDS.has(next.v) && !(next.v === 'import' && isPairedOpen(p, i + 2, '('));
+    const canPrefix = next !== undefined && !startsNextDecl
+      && (t.v === 'asserts' ? !next.nl : (t.v !== 'unique' || isId(p, i + 1, 'symbol')));
+    const isPrefix = TYPE_PREFIX_OPS.has(t.v) && i + 1 < end && canPrefix
+      && (next.k !== 'p' || next.v === '(' || next.v === '[' || next.v === '{') && !isId(p, i + 1, 'is');
+    return isPrefix ? skipTypeUnit(p, i + 1, end, depth + 1) : skipNamedType(p, i, end, depth);
+  }
+  if (t.k === 'num' || t.k === 'str') return skipTypePostfix(p, i + 1);
+  if (t.k === 'tpl' || t.k === 'tplHead') {
+    const after = skipTemplateType(p, i);
+    return after < 0 ? -1 : skipTypePostfix(p, after);
+  }
+  if (t.k !== 'p') return -1;
+
+  if (t.v === '-' || t.v === '+') return p.toks[i + 1]?.k === 'num' ? skipTypePostfix(p, i + 2) : -1;
+  if (t.v === '<') return skipFunctionType(p, skipAngle(p, i, end), end, depth);
+  if ((t.v !== '(' && t.v !== '[' && t.v !== '{') || t.match <= i) return -1;
+  if (t.v === '{' && !isTypeBlock(p, i)) return -1;
+  if (t.v === '(' && isP(p, t.match + 1, '=>') && opensParameterList(p, i)) return skipFunctionType(p, i, end, depth);
+  // A parenthesized type must contain a type, so comparisons like `a < (fn(() => 1)) > b` are not read as type arguments.
+  if (t.v === '(' && skipType(p, i + 1, t.match, depth + 1) !== t.match) return -1;
+  return skipTypePostfix(p, t.match + 1);
+}
+
+/** Skip one TypeScript type starting at `i`; returns the index after it or -1 when it cannot be parsed. */
+function skipType(p: Parser, i: number, end: number, depth = 0): number {
+  if (depth > MAX_TYPE_DEPTH) return -1;
+  let j = i;
+  for (;;) {
+    if (isP(p, j, '|') || isP(p, j, '&')) j++;
+    j = skipTypeUnit(p, j, end, depth);
+    if (j < 0 || j >= end) return j;
+    if (isP(p, j, '|') || isP(p, j, '&')) continue;
+    if (!isId(p, j, 'extends')) return j;
+
+    const constraint = skipType(p, j + 1, end, depth + 1);
+    // `extends` on a new line without a conditional `?` belongs to the next class member, not a type.
+    if (constraint < 0) return p.toks[j]!.nl ? j : -1;
+    if (!isP(p, constraint, '?')) return p.toks[j]!.nl && constraint < end ? j : constraint;
+    const whenTrue = skipType(p, constraint + 1, end, depth + 1);
+    if (whenTrue < 0 || !isP(p, whenTrue, ':')) return -1;
+    j = whenTrue + 1;
+  }
+}
+
+/** Skip an annotation the type reader rejects, up to where a declaration can continue. */
+function skipUnreadableType(p: Parser, i: number, end: number): number {
+  let j = i;
+  while (j < end) {
+    const t = p.toks[j]!;
+    if (t.k === 'p' && (t.v === ',' || t.v === ';' || t.v === '=')) return j;
+    if (j > i && t.nl && !continuesLine(p, j)) return j;
+    j = t.k === 'p' && (t.v === '(' || t.v === '[' || t.v === '{') && t.match > j ? t.match + 1 : j + 1;
+  }
+  return end;
+}
+
+/** Index after an optional `: Type` annotation at `i`. */
+function skipAnnotation(p: Parser, i: number, end: number): number {
+  if (!isP(p, i, ':')) return i;
+  const typeEnd = skipType(p, i + 1, end);
+  return typeEnd > 0 ? typeEnd : skipUnreadableType(p, i + 1, end);
+}
+
+/** Advance past one decorator at `i`, optionally scanning callbacks in its call or parenthesized parts. */
+function walkDecorator(p: Parser, i: number, end: number, scan: boolean): number {
+  let j = i + 1;
+  if (p.toks[j]?.k === 'id') j++;
+  while (j < end) {
+    if (isP(p, j, '.') && p.toks[j + 1]?.k === 'id') {
+      j += 2;
+      continue;
+    }
+    const callIdx = isP(p, j, '<') ? skipAngle(p, j, end) : j;
+    if (callIdx >= 0 && isPairedOpen(p, callIdx, '(')) {
+      const close = p.toks[callIdx]!.match;
+      if (scan) scanList(p, callIdx + 1, close);
+      j = close + 1;
+      continue;
+    }
+    break;
+  }
+  return j;
+}
+
+function skipDecorator(p: Parser, i: number, end: number): number {
+  return walkDecorator(p, i, end, false);
+}
+
+/** Emit barriers for callbacks passed to the decorators between `from` and `to`. */
+function scanDecorators(p: Parser, from: number, to: number): void {
+  let i = from;
+  while (i < to) i = isP(p, i, '@') ? walkDecorator(p, i, to, true) : i + 1;
+}
+
+function matchArrowHeader(p: Parser, i: number, end: number): ArrowHeader | null {
+  const first = p.toks[i];
+  if (!first || i >= end) return null;
+  if (first.k === 'id' && first.v !== 'async') {
+    return isP(p, i + 1, '=>')
+      ? { startIdx: i, paramOpen: -1, paramClose: -1, arrowIdx: i + 1, hasReturnType: false }
+      : null;
+  }
+  let header = p.arrowHeaders.get(i);
+  if (header === undefined) {
+    header = readArrowHeader(p, i);
+    p.arrowHeaders.set(i, header);
+  }
+  return header !== null && header.arrowIdx < end ? header : null;
+}
+
+/** True when `(open..close)` has the shape of a parameter list rather than an arbitrary expression. */
+function canBeParamList(p: Parser, open: number, close: number): boolean {
+  const { toks } = p;
+  let i = open + 1;
+  while (i < close) {
+    if (isP(p, i, '...')) i++;
+    const t = toks[i]!;
+    if (t.k === 'id') i++;
+    else if (isPairedOpen(p, i, '{') || isPairedOpen(p, i, '[')) i = t.match + 1;
+    else return false;
+    if (isP(p, i, '?')) {
+      i++;
+      if (i < close && !isP(p, i, ':') && !isP(p, i, ',') && !isP(p, i, '=')) return false;
+    }
+    if (isP(p, i, ':')) {
+      const after = skipType(p, i + 1, close);
+      if (after < 0) return false;
+      i = after;
+    }
+    if (isP(p, i, '=')) {
+      i++;
+      while (i < close && !isP(p, i, ',')) {
+        const cur = toks[i]!;
+        if ((cur.k === 'p' && (cur.v === '(' || cur.v === '[' || cur.v === '{')) || cur.k === 'jsx') {
+          if (cur.match <= i) return false;
+          i = cur.match + 1;
+        } else if (cur.k === 'tplHead') {
+          const after = skipTemplateType(p, i);
+          if (after < 0) return false;
+          i = after;
+        } else if (cur.k === 'p' && cur.v === '<') {
+          const after = skipAngle(p, i, close);
+          i = after > 0 ? after : i + 1;
+        } else {
+          i++;
+        }
+      }
+    }
+    if (i === close) return true;
+    if (!isP(p, i, ',')) return false;
+    i++;
+  }
+  return true;
+}
+
+function readArrowHeader(p: Parser, i: number): ArrowHeader | null {
+  const { toks } = p;
+  const end = toks.length;
+  let j = i;
+  if (isId(p, j, 'async') && toks[j + 1] !== undefined && !toks[j + 1]!.nl && !isP(p, j + 1, '=>')) j++;
+  if (toks[j]!.k === 'id') {
+    return isP(p, j + 1, '=>')
+      ? { startIdx: i, paramOpen: -1, paramClose: -1, arrowIdx: j + 1, hasReturnType: false }
+      : null;
+  }
+  if (isP(p, j, '<')) j = skipAngle(p, j, end);
+  if (!isPairedOpen(p, j, '(')) return null;
+  const paramClose = toks[j]!.match;
+  const base = { startIdx: i, paramOpen: j, paramClose };
+  if (isP(p, paramClose + 1, '=>')) return { ...base, arrowIdx: paramClose + 1, hasReturnType: false };
+  if (!isP(p, paramClose + 1, ':') || !canBeParamList(p, j, paramClose)) return null;
+  const typeEnd = skipType(p, paramClose + 2, end);
+  return isP(p, typeEnd, '=>') ? { ...base, arrowIdx: typeEnd, hasReturnType: true } : null;
+}
+
+/** True when `(open..close)` uses parameter-only syntax that cannot be a parenthesized expression. */
+function isArrowOnlyParamList(p: Parser, open: number, close: number): boolean {
+  const first = open + 1;
+  if (first === close || isP(p, first, '...')) return true;
+  const t = p.toks[first]!;
+  const afterFirst = isPairedOpen(p, first, '{') || isPairedOpen(p, first, '[') ? t.match + 1 : first + 1;
+  if (isP(p, afterFirst, ':')) return true;
+  return isP(p, afterFirst, '?') && (isP(p, afterFirst + 1, ':') || isP(p, afterFirst + 1, ',') || afterFirst + 1 === close);
+}
+
+/** True when an unmatched `:` follows a concise arrow body at `start`, proving an outer conditional still awaits its `:`. */
+function hasTrailingConditionalColon(p: Parser, start: number): boolean {
+  const cached = p.ternaryDrops.get(start);
+  if (cached !== undefined) return cached < 0;
+  const { toks } = p;
+  // Walk each top-level token in this bracket segment once, recording its `?`−`:` balance, then
+  // compute suffix minimums backwards so every position in the segment answers in O(1).
+  const visited: Array<{ pos: number; depth: number }> = [];
+  let depth = 0;
+  let j = start;
+  while (j < toks.length) {
+    const known = p.ternaryDrops.get(j);
+    if (known !== undefined) {
+      depth += known;
+      break;
+    }
+    visited.push({ pos: j, depth });
+    const t = toks[j]!;
+    if (t.k === 'tplMid' || t.k === 'tplTail' || t.k === 'jsxEnd') break;
+    if (t.k === 'jsx') {
+      if (t.match <= j) break;
+      j = t.match + 1;
+      continue;
+    }
+    if (t.k === 'tplHead') {
+      const after = skipTemplateType(p, j);
+      if (after < 0) break;
+      j = after;
+      continue;
+    }
+    if (t.k === 'p') {
+      if (t.v === ';' || t.v === ',' || t.v === ')' || t.v === ']' || t.v === '}') break;
+      if (t.v === '(' || t.v === '[' || t.v === '{') {
+        if (t.match <= j) break;
+        if (t.v === '(' && isP(p, t.match + 1, ':') && isArrowOnlyParamList(p, j, t.match)) {
+          const inner = matchArrowHeader(p, j, toks.length);
+          if (inner !== null) {
+            j = inner.arrowIdx + 1;
+            continue;
+          }
+        }
+        j = t.match + 1;
+        continue;
+      }
+      if (t.v === '?') depth++;
+      else if (t.v === ':') depth--;
+    }
+    j++;
+  }
+  let minDepth = depth;
+  for (let k = visited.length - 1; k >= 0; k--) {
+    const item = visited[k]!;
+    p.ternaryDrops.set(item.pos, minDepth - item.depth);
+    if (item.depth < minDepth) minDepth = item.depth;
+  }
+  return (p.ternaryDrops.get(start) ?? 0) < 0;
+}
+
+/** In `a ? (b) : c => d` the colon belongs to the conditional, not to an arrow return type. */
+function isConditionalColon(p: Parser, header: ArrowHeader): boolean {
+  if (!header.hasReturnType) return false;
+  // Only a single identifier between `:` and `=>` can double as the false branch's parameter.
+  if (header.arrowIdx !== header.paramClose + 3 || p.toks[header.paramClose + 2]!.k !== 'id') return false;
+  if (isArrowOnlyParamList(p, header.paramOpen, header.paramClose)) return false;
+  const body = header.arrowIdx + 1;
+  if (isPairedOpen(p, body, '{')) return !isP(p, p.toks[body]!.match + 1, ':');
+  return !hasTrailingConditionalColon(p, body);
+}
+
+function continuesLine(p: Parser, i: number): boolean {
+  const t = p.toks[i]!;
+  if (t.k === 'tpl' || t.k === 'tplHead') return true;
+  if (t.k === 'id') return t.v === 'in' || t.v === 'instanceof';
+  if (t.k !== 'p') return false;
+  if (t.v === '(') return matchArrowHeader(p, i, p.toks.length) === null;
+  return CONTINUATION_PUNCT.has(t.v);
+}
+
+function breaksStatement(p: Parser, prev: number, i: number, operand: boolean): boolean {
+  const prevTok = p.toks[prev];
+  if (
+    prevTok && prevTok.k === 'id' && RESTRICTED_KEYWORDS.has(prevTok.v)
+    && !isP(p, prev - 1, '.') && !isP(p, prev - 1, '?.')
+  ) return true;
+  return operand && !continuesLine(p, i);
+}
+
+/** Read the `{...}` body at `open` into `rec`; an unclosed body drops it. Returns the next token index. */
+function parseBody(p: Parser, open: number, rec: Rec): number {
+  if (!isPairedOpen(p, open, '{')) {
+    rec.drop = true;
+    return open + 1;
+  }
+  const { line, match } = p.toks[open]!;
+  rec.headEndLine = line;
+  p.scopes.push(rec.idx);
+  parseStatements(p, open + 1, match);
+  p.scopes.pop();
+  closeRec(rec, p.toks[match]!);
+  return match + 1;
+}
+
+function parseArrow(p: Parser, header: ArrowHeader, end: number, rec: Rec): number {
+  const body = header.arrowIdx + 1;
+  p.scopes.push(rec.idx);
+  if (header.paramOpen >= 0) parseParams(p, header.paramOpen, header.paramClose);
+  p.scopes.pop();
+  if (isP(p, body, '{')) return parseBody(p, body, rec);
+
+  rec.headEndLine = p.toks[header.arrowIdx]!.line;
+  p.scopes.push(rec.idx);
+  const next = scanExpr(p, body, end, { stopComma: true });
+  p.scopes.pop();
+  closeRec(rec, p.toks[next - 1]!);
+  return next;
+}
+
+function parseAnonymousArrow(p: Parser, header: ArrowHeader, end: number): number {
+  return parseArrow(p, header, end, openRec(p, 'anonymous', '', p.toks[header.startIdx]!));
+}
+
+/** True when a signature may end right before `i`: at a body, a terminator or a new line. */
+function endsSignature(p: Parser, i: number, end: number): boolean {
+  const t = p.toks[i];
+  if (t === undefined || i >= end || t.nl) return true;
+  return t.k === 'p' && (t.v === '{' || t.v === ';' || t.v === ',');
+}
+
+/**
+ * Type parameters, parameters, return type and body of a declaration, function expression or
+ * method starting right after its name. Always settles `rec`; returns the next token index.
+ */
+function parseCallable(p: Parser, afterName: number, end: number, rec: Rec): number {
+  const { toks } = p;
+  const open = isP(p, afterName, '<') ? skipAngle(p, afterName, end) : afterName;
+  if (open < 0) return closeUnreadable(p, rec, afterName, end);
+  if (!isPairedOpen(p, open, '(')) {
+    rec.drop = true;
+    return open;
+  }
+  const close = toks[open]!.match;
+  p.scopes.push(rec.idx);
+  parseParams(p, open, close);
+  p.scopes.pop();
+
+  let next = close + 1;
+  if (isP(p, next, ':')) {
+    const typeEnd = skipType(p, next + 1, end);
+    if (typeEnd < 0 || !endsSignature(p, typeEnd, end)) return closeUnreadable(p, rec, next + 1, end);
+    next = typeEnd;
+  }
+  if (isP(p, next, '{')) return parseBody(p, next, rec);
+  if (isP(p, next, ';') && toks[next]!.line === toks[next - 1]!.endLine) next++;
+  closeRec(rec, toks[next - 1]!);
+  return next;
+}
+
+function indexAfterFunctionName(p: Parser, fnIdx: number): number {
+  let i = fnIdx + 1;
+  if (isP(p, i, '*')) i++;
+  return p.toks[i]?.k === 'id' ? i + 1 : i;
+}
+
+function parseFunctionDeclaration(p: Parser, startIdx: number, fnIdx: number, end: number): number {
+  const afterName = indexAfterFunctionName(p, fnIdx);
+  const nameTok = p.toks[afterName - 1]!;
+  const isNamed = afterName - 1 > fnIdx && nameTok.k === 'id';
+  const name = isNamed ? `${nameTok.v}${makeSignature(p, afterName, end, nameTok.line)}` : '';
+  const rec = openRec(p, isNamed ? 'function' : 'anonymous', name, p.toks[startIdx]!);
+  return parseCallable(p, afterName, end, rec);
+}
+
+function parseParams(p: Parser, open: number, close: number): void {
+  const { toks } = p;
+  let i = open + 1;
+  while (i < close) {
+    const before = i;
+    while (isP(p, i, '@')) i = skipDecorator(p, i, close);
+    scanDecorators(p, before, i);
+    while (
+      toks[i]!.k === 'id' && PARAM_MODIFIERS.has(toks[i]!.v)
+      && (toks[i + 1]!.k === 'id' || isP(p, i + 1, '{') || isP(p, i + 1, '['))
+    ) i++;
+    if (isP(p, i, '...')) i++;
+    if (i < close && toks[i]!.k === 'id') i++;
+    else i = parsePattern(p, i);
+    if (isP(p, i, '?')) i++;
+    i = skipAnnotation(p, i, close);
+    if (isP(p, i, '=')) i = scanExpr(p, i + 1, close, { stopComma: true });
+    if (isP(p, i, ',')) i++;
+    if (i === before) i++;
+  }
+}
+
+/** Scan the defaults of a destructuring pattern at `i`; returns `i` when there is no pattern. */
+function parsePattern(p: Parser, i: number): number {
+  if (isPairedOpen(p, i, '{')) parseObjectLiteral(p, i + 1, p.toks[i]!.match);
+  else if (isPairedOpen(p, i, '[')) scanList(p, i + 1, p.toks[i]!.match);
+  else return i;
+  return p.toks[i]!.match + 1;
+}
+
+function isObjectKeyEnd(p: Parser, i: number): boolean {
+  const t = p.toks[i];
+  return t === undefined || (t.k === 'p' && ['(', ':', ',', '=', '}', '<'].includes(t.v));
+}
+
+function parseObjectLiteral(p: Parser, from: number, end: number): void {
+  const { toks } = p;
+  let i = from;
+  while (i < end) {
+    const before = i;
+    if (isP(p, i, '...')) {
+      i = scanExpr(p, i + 1, end, { stopComma: true });
+    } else if (!isP(p, i, ',')) {
+      let k = i;
+      while (
+        (isId(p, k, 'async') || isId(p, k, 'get') || isId(p, k, 'set')) && !isObjectKeyEnd(p, k + 1)
+      ) k++;
+      if (isP(p, k, '*')) k++;
+      const isComputed = isPairedOpen(p, k, '[');
+      const after = isComputed ? toks[k]!.match + 1 : k + 1;
+      const isMethod = after < end && (isP(p, after, '(') || isP(p, after, '<'));
+      const rec = isMethod ? openRec(p, 'anonymous', '', toks[before]!) : null;
+      if (isComputed) scanList(p, k + 1, after - 1);
+      if (rec) i = parseCallable(p, after, end, rec);
+      else if (isP(p, after, ':') || isP(p, after, '=')) i = scanExpr(p, after + 1, end, { stopComma: true });
+      else i = after;
+    }
+    if (isP(p, i, ',') || i === before) i++;
+  }
+}
+
+function scanList(p: Parser, from: number, end: number): void {
+  let i = from;
+  while (i < end) {
+    const next = scanExpr(p, i, end, { stopComma: true });
+    i = next > i ? next : i + 1;
+    if (isP(p, i, ',') || isP(p, i, ';')) i++;
+  }
+}
+
+function scanTemplate(p: Parser, i: number, end: number): number {
+  let part = i;
+  for (;;) {
+    const next = p.toks[part]!.match;
+    if (next < 0) return Math.min(part + 1, end);
+    scanList(p, part + 1, next);
+    if (p.toks[next]!.k === 'tplTail') return next + 1;
+    part = next;
+  }
+}
+
+/** Scan the `{...}` groups of one JSX element; nested elements are already flattened into it. */
+function scanJsx(p: Parser, i: number): number {
+  const close = p.toks[i]!.match;
+  if (close < 0) return i + 1;
+  let j = i + 1;
+  while (j < close) {
+    if (!isPairedOpen(p, j, '{')) {
+      j++;
+      continue;
+    }
+    scanList(p, j + 1, p.toks[j]!.match);
+    j = p.toks[j]!.match + 1;
+  }
+  return close + 1;
+}
+
+/** Function, class or arrow function that starts an operand at `i`; -1 when there is none. */
+function parseCallableOperand(p: Parser, i: number, end: number, inConditional: boolean): number {
+  const fnIdx = functionKeywordAt(p, i);
+  if (fnIdx >= 0) return parseCallable(p, indexAfterFunctionName(p, fnIdx), end, openRec(p, 'anonymous', '', p.toks[i]!));
+  if (isId(p, i, 'class')) return parseClass(p, i, i, end, false);
+  const header = matchArrowHeader(p, i, end);
+  if (header === null || (inConditional && isConditionalColon(p, header))) return -1;
+  return parseAnonymousArrow(p, header, end);
+}
+
+/** Index of the `function` keyword of a (possibly async) function starting at `i`, or -1. */
+function functionKeywordAt(p: Parser, i: number): number {
+  if (isId(p, i, 'function')) return i;
+  return isId(p, i, 'async') && isId(p, i + 1, 'function') && !p.toks[i + 1]!.nl ? i + 1 : -1;
+}
+
+/**
+ * Scan one expression from `start`, emitting anonymous entries for runtime callbacks and
+ * stopping at `;`, an unmatched `:`, an optional top-level `,`, or an automatic-semicolon
+ * break. Returns the index of the first token it did not consume.
+ */
+function scanExpr(p: Parser, start: number, end: number, opts: ExprOptions = {}): number {
+  const { toks } = p;
+  let i = start;
+  let operand = false;
+  let openConditionals = 0;
+
+  while (i < end) {
+    const t = toks[i]!;
+    if (t.k === 'tplMid' || t.k === 'tplTail' || t.k === 'jsxEnd') return i;
+    if (t.k === 'p') {
+      if (t.v === ';' || t.v === ')' || t.v === ']' || t.v === '}') return i;
+      if (t.v === ',' && opts.stopComma) return i;
+      if (t.v === ':') {
+        if (openConditionals === 0) return i;
+        openConditionals--;
+        operand = false;
+        i++;
+        continue;
+      }
+    }
+    if (i > start && t.nl && breaksStatement(p, i - 1, i, operand)) return i;
+
+    if (t.k === 'jsx' || t.k === 'tplHead') {
+      i = t.k === 'jsx' ? scanJsx(p, i) : scanTemplate(p, i, end);
+      operand = true;
+      continue;
+    }
+    if (t.k === 'id' && i > start && (isP(p, i - 1, '.') || isP(p, i - 1, '?.'))) {
+      operand = true;
+      i++;
+      continue;
+    }
+    if (!operand && t.k === 'p' && t.v === '@') {
+      let j = i;
+      while (isP(p, j, '@')) j = skipDecorator(p, j, end);
+      if (isId(p, j, 'class')) {
+        i = parseClass(p, i, j, end, false);
+        operand = true;
+        continue;
+      }
+      scanDecorators(p, i, j);
+      i = Math.max(j, i + 1);
+      continue;
+    }
+    if (!operand && (t.k === 'id' || t.v === '(' || t.v === '<')) {
+      const next = parseCallableOperand(p, i, end, openConditionals > 0);
+      if (next >= 0) {
+        i = next;
+        operand = true;
+        continue;
+      }
+    }
+    if (t.k === 'id') {
+      const typeEnd: number = operand && (t.v === 'as' || t.v === 'satisfies') ? skipType(p, i + 1, end) : -1;
+      operand = typeEnd > 0 || !OPERATOR_KEYWORDS.has(t.v);
+      i = typeEnd > 0 ? typeEnd : i + 1;
+      continue;
+    }
+    if (t.k !== 'p') {
+      operand = true;
+      i++;
+      continue;
+    }
+    if (t.v === '{' && (operand || opts.heritage)) return i;
+    if (t.v === '(' || t.v === '[' || t.v === '{') {
+      // Code after an unclosed bracket is read as statements again.
+      if (t.match <= i) return i + 1;
+      if (t.v === '{') parseObjectLiteral(p, i + 1, t.match);
+      else scanList(p, i + 1, t.match);
+      i = t.match + 1;
+      operand = true;
+      continue;
+    }
+    const isTypeArgs = operand || (i > start && isP(p, i - 1, '?.'));
+    if (t.v === '<' && !isTypeArgs) {
+      const castEnd = skipType(p, i + 1, end);
+      if (isP(p, castEnd, '>')) {
+        i = castEnd + 1;
+        continue;
+      }
+    }
+    if (t.v === '<' && isTypeArgs) {
+      const argsEnd = opts.heritage ? skipAngle(p, i, end) : skipTypeArguments(p, i, end);
+      if (argsEnd > 0) {
+        i = argsEnd;
+        continue;
+      }
+      if (opts.heritage) return i;
+    }
+    if (t.v === '?' && operand) openConditionals++;
+    if (t.v !== '!' && t.v !== '++' && t.v !== '--') operand = false;
+    i++;
+  }
+  return i;
+}
+
+/** `function () {}.bind(this)`, an immediate call or a cast: the function is only part of the value. */
+function isPartOfLargerValue(p: Parser, fnIdx: number, end: number): boolean {
+  const afterName = indexAfterFunctionName(p, fnIdx);
+  const open = isP(p, afterName, '<') ? skipAngle(p, afterName, end) : afterName;
+  if (!isPairedOpen(p, open, '(')) return false;
+  let body = p.toks[open]!.match + 1;
+  if (isP(p, body, ':')) body = skipType(p, body + 1, end);
+  if (!isPairedOpen(p, body, '{')) return false;
+  const after = p.toks[body]!.match + 1;
+  const next = p.toks[after];
+  if (next === undefined || after >= end || (next.nl && !continuesLine(p, after))) return false;
+  return next.k !== 'p' || (next.v !== ';' && next.v !== ',');
+}
+
+/** Read the value of a variable or class field; `rec` is the named entry it produced, if any. */
+function parseInitializer(p: Parser, i: number, end: number, ctx: InitContext): { next: number; rec: Rec | null } {
+  const startTok = p.toks[ctx.startIdx]!;
+  const fnIdx = functionKeywordAt(p, i);
+  const arrow = fnIdx < 0 ? matchArrowHeader(p, i, end) : null;
+  if (ctx.name !== null && (arrow !== null || (fnIdx >= 0 && !isPartOfLargerValue(p, fnIdx, end)))) {
+    const rec = openRec(p, ctx.kind, ctx.name, startTok);
+    p.scopes.push(rec.idx);
+    scanDecorators(p, ctx.startIdx, ctx.nameIdx);
+    p.scopes.pop();
+    const next = arrow !== null
+      ? parseArrow(p, arrow, end, rec)
+      : parseCallable(p, indexAfterFunctionName(p, fnIdx), end, rec);
+    return { next, rec };
+  }
+
+  scanDecorators(p, ctx.startIdx, ctx.nameIdx);
+  if (ctx.constKind === null || ctx.name === null) {
+    return { next: scanExpr(p, i, end, { stopComma: true }), rec: null };
+  }
+  const rec = openRec(p, ctx.constKind, ctx.name, startTok);
+  p.scopes.push(rec.idx);
+  const next = scanExpr(p, i, end, { stopComma: true });
+  p.scopes.pop();
+  closeRec(rec, p.toks[next - 1]!);
+  return { next, rec };
+}
+
+/** Consume a `;` after the declaration `rec`, extending its range when both share a line. */
+function consumeTerminator(p: Parser, i: number, rec: Rec | null): number {
+  if (!isP(p, i, ';')) return i;
+  const semicolon = p.toks[i]!;
+  if (rec && semicolon.line === p.toks[i - 1]!.endLine) closeRec(rec, semicolon);
+  return i + 1;
+}
+
+function parseVariableStatement(p: Parser, startIdx: number, keywordIdx: number, end: number, exported: boolean): number {
+  const { toks } = p;
+  const constKind = exported && p.scopes.length === 0 ? toks[keywordIdx]!.v : null;
+  let i = keywordIdx + 1;
+  let rec: Rec | null = null;
+
+  while (i < end) {
+    const nameIdx = i;
+    const name = toks[i]!.k === 'id' ? toks[i]!.v : null;
+    i = name !== null ? i + 1 : parsePattern(p, i);
+    if (i === nameIdx) break;
+    if (isP(p, i, '!')) i++;
+    i = skipAnnotation(p, i, end);
+    const declStart = nameIdx === keywordIdx + 1 ? startIdx : nameIdx;
+    rec = null;
+    if (isP(p, i, '=')) {
+      const init = parseInitializer(p, i + 1, end, { name, startIdx: declStart, nameIdx, kind: 'function', constKind });
+      i = init.next;
+      rec = init.rec;
+    } else if (constKind !== null && name !== null) {
+      rec = openRec(p, constKind, name, toks[declStart]!);
+      closeRec(rec, toks[i - 1]!);
+    }
+    if (!isP(p, i, ',')) break;
+    i++;
+  }
+  return consumeTerminator(p, i, rec);
+}
+
+function parseClassBody(p: Parser, open: number, close: number): void {
+  let i = open + 1;
+  while (i < close) {
+    if (isP(p, i, ';')) i++;
+    else i = Math.max(parseClassMember(p, i, close), i + 1);
+  }
+}
+
+function parseClassMember(p: Parser, memberStart: number, close: number): number {
+  const { toks } = p;
+  let i = memberStart;
+  while (isP(p, i, '@')) i = skipDecorator(p, i, close);
+  if (isId(p, i, 'static') && isPairedOpen(p, i + 1, '{')) {
+    const block = toks[i + 1]!;
+    parseStatements(p, i + 2, block.match);
+    return block.match + 1;
+  }
+  while (
+    i < close && toks[i]!.k === 'id' && MEMBER_MODIFIERS.has(toks[i]!.v)
+    && !(toks[i + 1]!.k === 'p' && MEMBER_NAME_FOLLOWERS.has(toks[i + 1]!.v))
+    && !(toks[i + 1]!.nl && !MULTILINE_MEMBER_MODIFIERS.has(toks[i]!.v))
+  ) i++;
+  if (isP(p, i, '*')) i++;
+  if (i >= close) return close;
+
+  const nameIdx = i;
+  const key = toks[nameIdx]!;
+  const isComputed = isPairedOpen(p, nameIdx, '[');
+  if (!isComputed && key.k !== 'id' && key.k !== 'str' && key.k !== 'num') return nameIdx + 1;
+  // Quoted and computed names cannot be addressed by symbol, so such methods stay barriers.
+  const name = key.k === 'id' ? key.v : null;
+  let afterKey = isComputed ? key.match + 1 : nameIdx + 1;
+  if (isP(p, afterKey, '?') || isP(p, afterKey, '!')) afterKey++;
+
+  if (isP(p, afterKey, '(') || isP(p, afterKey, '<')) {
+    const signature = name !== null ? `${name}${makeSignature(p, afterKey, close, key.line)}` : '';
+    const rec = openRec(p, name !== null ? 'method' : 'anonymous', signature, toks[memberStart]!);
+    p.scopes.push(rec.idx);
+    scanDecorators(p, memberStart, nameIdx);
+    if (isComputed) scanList(p, nameIdx + 1, key.match);
+    p.scopes.pop();
+    return parseCallable(p, afterKey, close, rec);
+  }
+
+  if (isComputed) scanList(p, nameIdx + 1, key.match);
+  i = skipAnnotation(p, afterKey, close);
+  if (!isP(p, i, '=')) {
+    scanDecorators(p, memberStart, nameIdx);
+    return i;
+  }
+  const init = parseInitializer(p, i + 1, close, { name, startIdx: memberStart, nameIdx, kind: 'method', constKind: null });
+  return consumeTerminator(p, init.next, init.rec);
+}
+
+/**
+ * Walk a class, interface or enum header and return the index of the token that ends it:
+ * the body `{`, an unreadable `<`, or anything that cannot belong to a header.
+ */
+function scanHeader(p: Parser, from: number, end: number, scanHeritage: boolean): number {
+  let i = from;
+  while (i < end) {
+    const t = p.toks[i]!;
+    if (t.k === 'id') {
+      if (
+        HEADER_STOP_KEYWORDS.has(t.v) && !isP(p, i - 1, '.')
+        && !(t.v === 'import' && isPairedOpen(p, i + 1, '('))
+      ) return i;
+      i = scanHeritage && t.v === 'extends' ? scanExpr(p, i + 1, end, { heritage: true }) : i + 1;
+      continue;
+    }
+    if (t.k !== 'p') return i;
+    if (t.v === '<') {
+      const after = skipAngle(p, i, end);
+      if (after < 0) return i;
+      i = after;
+    } else if (isPairedOpen(p, i, '(')) i = t.match + 1;
+    else if (t.v === ',' || t.v === '.') i++;
+    else return i;
+  }
+  return i;
+}
+
+function parseClass(p: Parser, startIdx: number, classIdx: number, end: number, isDeclaration: boolean): number {
+  const nameTok = p.toks[classIdx + 1];
+  const hasName = nameTok !== undefined && nameTok.k === 'id' && nameTok.v !== 'extends' && nameTok.v !== 'implements';
+  const isNamed = isDeclaration && hasName;
+  const rec = openRec(p, isNamed ? 'class' : 'anonymous', isNamed ? nameTok.v : '', p.toks[startIdx]!);
+  p.scopes.push(rec.idx);
+  scanDecorators(p, startIdx, classIdx);
+  const open = scanHeader(p, classIdx + (hasName ? 2 : 1), end, true);
+  if (isPairedOpen(p, open, '{')) parseClassBody(p, open, p.toks[open]!.match);
+  p.scopes.pop();
+  return closeAtBody(p, rec, open, end);
+}
+
+/** Settle `rec` with the body at `open`, whose content is already read; returns the next token index. */
+function closeAtBody(p: Parser, rec: Rec, open: number, end: number): number {
+  if (isP(p, open, '<')) return closeUnreadable(p, rec, open, end);
+  if (!isPairedOpen(p, open, '{')) {
+    rec.drop = true;
+    return isP(p, open, '{') ? open + 1 : open;
+  }
+  const { line, match } = p.toks[open]!;
+  rec.headEndLine = line;
+  closeRec(rec, p.toks[match]!);
+  return match + 1;
+}
+
+function parseBracedType(p: Parser, startIdx: number, keywordIdx: number, end: number): number {
+  const kind = p.toks[keywordIdx]!.v;
+  const rec = openRec(p, kind, p.toks[keywordIdx + 1]!.v, p.toks[startIdx]!);
+  const open = scanHeader(p, keywordIdx + 2, end, false);
+  if (kind === 'enum' && isPairedOpen(p, open, '{')) scanList(p, open + 1, p.toks[open]!.match);
+  return closeAtBody(p, rec, open, end);
+}
+
+function parseTypeAlias(p: Parser, startIdx: number, typeIdx: number, end: number): number {
+  const equals = isP(p, typeIdx + 2, '<') ? skipAngle(p, typeIdx + 2, end) : typeIdx + 2;
+  if (!isP(p, equals, '=')) return typeIdx + 1;
+  const rec = openRec(p, 'type', p.toks[typeIdx + 1]!.v, p.toks[startIdx]!);
+  const typeEnd = skipType(p, equals + 1, end);
+  const next = typeEnd > 0 ? typeEnd : skipUnreadableType(p, equals + 1, end);
+  closeRec(rec, p.toks[next - 1]!);
+  return consumeTerminator(p, next, rec);
+}
+
+function isUsingDeclaration(p: Parser, i: number): boolean {
+  const next = p.toks[i + 1];
+  if (!isId(p, i, 'using') || next === undefined || next.k !== 'id' || next.nl) return false;
+  if (!OPERATOR_KEYWORDS.has(next.v)) return true;
+  return isP(p, i + 2, '=') || isP(p, i + 2, ':') || isId(p, i + 2, 'of');
+}
+
+/** Skip a `for` loop's variable initializer list so type annotations are not scanned as expressions. */
+function scanForInit(p: Parser, from: number, close: number): number {
+  let j = from;
+  if (isId(p, j, 'await') && isUsingDeclaration(p, j + 1) && !p.toks[j + 1]!.nl) j += 2;
+  else if (isId(p, j, 'const') || isId(p, j, 'let') || isId(p, j, 'var') || isUsingDeclaration(p, j)) j++;
+  else return from;
+
+  while (j < close) {
+    const start = j;
+    if (p.toks[j]!.k === 'id') j++;
+    else j = parsePattern(p, j);
+    if (j === start) break;
+    if (isP(p, j, '!')) j++;
+    j = skipAnnotation(p, j, close);
+    if (isP(p, j, '=')) j = scanExpr(p, j + 1, close, { stopComma: true });
+    if (!isP(p, j, ',')) break;
+    j++;
+  }
+  return j;
+}
+
+function parseKeywordHead(p: Parser, i: number): number {
+  const open = isId(p, i + 1, 'await') ? i + 2 : i + 1;
+  if (!isPairedOpen(p, open, '(')) return open;
+  const close = p.toks[open]!.match;
+  const rest = isId(p, i, 'for') ? scanForInit(p, open + 1, close) : open + 1;
+  scanList(p, rest, close);
+  return close + 1;
+}
+
+/** `namespace A.B {`, `module 'x' {` or `global {`: members are listed as if outside; -1 when not a block. */
+function parseNamespace(p: Parser, i: number): number {
+  let open = i + 1;
+  if (!isId(p, i, 'global')) {
+    const name = p.toks[open];
+    if (name === undefined || (name.k !== 'id' && name.k !== 'str')) return -1;
+    open++;
+    while (isP(p, open, '.') && p.toks[open + 1]?.k === 'id') open += 2;
+  }
+  if (!isPairedOpen(p, open, '{')) return -1;
+  const close = p.toks[open]!.match;
+  parseStatements(p, open + 1, close);
+  return close + 1;
+}
+
+/** Declaration or control-flow head introduced by the keyword at `i`; -1 when it is an expression. */
+function parseKeywordStatement(p: Parser, startIdx: number, i: number, end: number, exported: boolean): number {
+  const next = p.toks[i + 1];
+  const hasNameNext = next !== undefined && next.k === 'id';
+  switch (p.toks[i]!.v) {
+    case 'function':
+    case 'async': {
+      const fnIdx = functionKeywordAt(p, i);
+      return fnIdx >= 0 ? parseFunctionDeclaration(p, startIdx, fnIdx, end) : -1;
+    }
+    case 'class':
+      return parseClass(p, startIdx, i, end, true);
+    case 'interface':
+    case 'enum':
+      return hasNameNext ? parseBracedType(p, startIdx, i, end) : -1;
+    case 'type':
+      return hasNameNext && !next.nl && (isP(p, i + 2, '=') || isP(p, i + 2, '<'))
+        ? parseTypeAlias(p, startIdx, i, end)
+        : -1;
+    case 'const':
+      return isId(p, i + 1, 'enum') && p.toks[i + 2]?.k === 'id'
+        ? parseBracedType(p, startIdx, i + 1, end)
+        : parseVariableStatement(p, startIdx, i, end, exported);
+    case 'let':
+    case 'var':
+      return hasNameNext || isP(p, i + 1, '{') || isP(p, i + 1, '[')
+        ? parseVariableStatement(p, startIdx, i, end, exported)
+        : -1;
+    case 'using':
+      return isUsingDeclaration(p, i) ? parseVariableStatement(p, startIdx, i, end, exported) : -1;
+    case 'await':
+      return isUsingDeclaration(p, i + 1) && !next!.nl
+        ? parseVariableStatement(p, startIdx, i + 1, end, exported)
+        : -1;
+    case 'namespace':
+    case 'module':
+    case 'global':
+      return parseNamespace(p, i);
+    case 'if':
+    case 'while':
+    case 'for':
+    case 'with':
+    case 'switch':
+    case 'catch':
+      return parseKeywordHead(p, i);
+    case 'else':
+    case 'try':
+    case 'finally':
+    case 'do':
+    case 'break':
+    case 'continue':
+    case 'debugger':
+      return i + 1;
+    case 'case': {
+      const stop = scanExpr(p, i + 1, end);
+      return isP(p, stop, ':') ? stop + 1 : stop;
+    }
+    default:
+      return isP(p, i + 1, ':') && !exported ? i + 2 : -1;
+  }
+}
+
+function parseStatement(p: Parser, i: number, end: number): number {
+  const { toks } = p;
+  if (isP(p, i, ';')) return i + 1;
+  if (isP(p, i, '{')) {
+    if (!isPairedOpen(p, i, '{')) return i + 1;
+    parseStatements(p, i + 1, toks[i]!.match);
+    return toks[i]!.match + 1;
+  }
+
+  let j = i;
+  while (isP(p, j, '@')) j = skipDecorator(p, j, end);
+  const exported = isId(p, j, 'export');
+  if (exported) {
+    j++;
+    if (isId(p, j, 'default')) j++;
+    while (isP(p, j, '@')) j = skipDecorator(p, j, end);
+  }
+  while (isId(p, j, 'declare') && toks[j + 1]?.k === 'id' && !toks[j + 1]!.nl) j++;
+  if (isId(p, j, 'abstract') && isId(p, j + 1, 'class') && !toks[j + 1]!.nl) j++;
+  if (j >= end) return end;
+
+  if (!isId(p, j, 'class')) scanDecorators(p, i, j);
+  if (toks[j]!.k === 'id') {
+    const next = parseKeywordStatement(p, i, j, end, exported);
+    if (next >= 0) return next;
+  }
+  const stop = scanExpr(p, j, end);
+  return isP(p, stop, ';') ? stop + 1 : stop;
+}
+
+function parseStatements(p: Parser, from: number, end: number): void {
+  let i = from;
+  while (i < end) i = Math.max(parseStatement(p, i, end), i + 1);
+}
+
+function isDefinition(rec: Rec): boolean {
+  return rec.entry.kind === 'function' || rec.entry.kind === 'method' || rec.entry.kind === 'class';
+}
+
+function markAmbiguous(entry: OutlineEntry, sharedLine: number): void {
+  if (entry.kind === 'class') {
+    // Clamp the class to the shared line so its members on other lines stay addressable.
+    entry.scopeEndLine = entry.endLine;
+    entry.startLine = sharedLine;
+    entry.endLine = sharedLine;
+  }
+  entry.kind = 'ambiguous';
+  entry.name = extractOutlineBaseName(entry.name);
+}
+
+/**
+ * Definitions that cannot be read on their own by line range become `ambiguous`: those that
+ * share a boundary line with a neighbouring definition or callback, and those that start in
+ * the header of the scope directly around them.
+ */
+function resolveSharedLines(recs: Rec[]): OutlineEntry[] {
+  const kept = recs.filter((rec) => !rec.drop);
+  const scopes = kept.filter((rec) => isDefinition(rec) || rec.entry.kind === 'anonymous');
+  // Two scopes that do not contain each other touch on a line exactly when one ends before the
+  // other starts there, so the earliest end and the latest start per line decide every pair.
+  const firstEndOnLine = new Map<number, number>();
+  const lastStartOnLine = new Map<number, number>();
+  for (const { entry, startPos, endPos } of scopes) {
+    firstEndOnLine.set(entry.endLine, Math.min(firstEndOnLine.get(entry.endLine) ?? Infinity, endPos));
+    lastStartOnLine.set(entry.startLine, Math.max(lastStartOnLine.get(entry.startLine) ?? -1, startPos));
+  }
+
+  const scopeAround = new Map<number, Rec | undefined>();
+  const isScope = new Set(scopes);
+  for (const rec of recs) {
+    const parent = recs[rec.parent];
+    scopeAround.set(rec.idx, parent === undefined || isScope.has(parent) ? parent : scopeAround.get(parent.idx));
+  }
+
+  const sharedLines = new Map<Rec, number>();
+  for (const rec of scopes.filter(isDefinition)) {
+    const { startLine, endLine } = rec.entry;
+    const around = scopeAround.get(rec.idx);
+    const startsShared = (firstEndOnLine.get(startLine) ?? Infinity) <= rec.startPos
+      || (around !== undefined && startLine <= around.headEndLine);
+    if (startsShared) sharedLines.set(rec, startLine);
+    else if ((lastStartOnLine.get(endLine) ?? -1) >= rec.endPos) sharedLines.set(rec, endLine);
+  }
+  for (const [rec, line] of sharedLines) markAmbiguous(rec.entry, line);
+  return kept.map((rec) => rec.entry);
+}
+
+function parseTsJsOutline(text: string, ext: string): OutlineEntry[] {
+  const p: Parser = {
+    text,
+    toks: tokenizeTsJs(text, JSX_EXTENSIONS.has(ext)),
+    recs: [],
+    scopes: [],
+    angleEnds: new Map(),
+    arrowHeaders: new Map(),
+    bodyless: { end: -1, stop: -1 },
+    ternaryDrops: new Map(),
+  };
+  try {
+    parseStatements(p, 0, p.toks.length);
+  } catch (error) {
+    // Pathological nesting can exhaust the stack; an empty outline is safer than wrong ranges.
+    if (error instanceof RangeError) return [];
+    throw error;
+  }
+  return resolveSharedLines(p.recs);
 }
 
 /**
@@ -1732,377 +2084,6 @@ function findBraceBlockEnd(lines: string[], startIdx: number, opts: BraceScanOpt
   }
 
   return lines.length;
-}
-
-function parseTsJsOutline(lines: string[]): OutlineEntry[] {
-  const entries: OutlineEntry[] = [];
-  const containerEndStack: Array<{ endLine: number; kind: string }> = [];
-  const maskedFile = maskTsJsLines(lines);
-  const { codeLines } = maskedFile;
-
-  let i = 0;
-  while (i < lines.length) {
-    const lineNum = i + 1;
-    for (let s = containerEndStack.length - 1; s >= 0; s--) {
-      if (lineNum > containerEndStack[s]!.endLine) {
-        containerEndStack.splice(s, 1);
-      }
-    }
-
-    const line = codeLines[i]!;
-    const trimmed = line.trim();
-    if (!trimmed) {
-      i++;
-      continue;
-    }
-
-    const depth = containerEndStack.length;
-    const parentKind = containerEndStack[depth - 1]?.kind;
-
-    // Detect multiple declarations sharing one line (or a new declaration sharing a line with a closing `}`).
-    const segments = splitTopLevelLineSegments(line);
-    if (segments.length > 1) {
-      const closesPriorBlock = segments[0]!.text.startsWith('}');
-      const poppedContainer = closesPriorBlock && containerEndStack[depth - 1]?.endLine === lineNum;
-      const afterCloseParentKind = poppedContainer ? containerEndStack[depth - 2]?.kind : parentKind;
-      const declared = segments
-        .map((seg, segIdx) => ({
-          seg,
-          decl: extractDeclarationInSegment(seg.text, segIdx > 0 ? afterCloseParentKind : parentKind),
-        }))
-        .filter((item): item is { seg: LineSegment; decl: SegmentDeclaration } => item.decl !== null);
-
-      if (declared.length > 1 || (closesPriorBlock && declared.length >= 1)) {
-        if (closesPriorBlock) {
-          for (const prev of entries) {
-            if (prev.endLine === lineNum && prev.kind !== 'anonymous') {
-              if (prev.kind === 'class') {
-                prev.kind = 'ambiguous';
-                prev.startLine = lineNum;
-                prev.endLine = lineNum;
-              } else {
-                prev.kind = 'ambiguous';
-              }
-            }
-          }
-          if (poppedContainer) {
-            containerEndStack.pop();
-          }
-        }
-        const entryDepth = containerEndStack.length;
-        for (let idx = 0; idx < declared.length; idx++) {
-          const { seg, decl } = declared[idx]!;
-          const isLast = idx === declared.length - 1;
-          const trailingBlock = isLast
-            ? findTsJsBlockEnd(maskedFile, i, {
-              startCol: seg.startCol,
-              expectParenHeader: decl.kind === 'callable' && decl.hasParen,
-              skipHeaderGenerics: decl.kind === 'class',
-              isArrowFunction: decl.isArrow,
-            })
-            : null;
-          const endLine = trailingBlock ? trailingBlock.endLine : lineNum;
-          entries.push({
-            kind: 'ambiguous',
-            name: decl.name,
-            startLine: lineNum,
-            endLine: decl.kind === 'class' ? lineNum : endLine,
-            depth: entryDepth,
-          });
-          if (!isLast || endLine === lineNum) {
-            const segEnd = seg.startCol + seg.text.length;
-            const inlineBody = trailingBlock
-              ? (trailingBlock.bodyOpenCol >= 0
-                ? { col: trailingBlock.bodyOpenCol + 1, isBrace: true }
-                : trailingBlock.arrowCol >= 0
-                  ? { col: trailingBlock.arrowCol + 2, isBrace: false }
-                  : null)
-              : findInlineBodyStartCol(line, seg.startCol, segEnd, decl);
-            if (inlineBody) {
-              emitInlineBodyAmbiguities(
-                line,
-                inlineBody.col,
-                segEnd,
-                inlineBody.isBrace,
-                lineNum,
-                entryDepth + 1,
-                decl.kind,
-                entries,
-              );
-            }
-          } else if (trailingBlock && endLine > lineNum) {
-            containerEndStack.push({
-              endLine,
-              kind: decl.kind === 'class' ? 'class' : 'ambiguous',
-            });
-          }
-        }
-        i++;
-        continue;
-      }
-    }
-
-    const fnDecl = matchDeclarationWithGenerics(codeLines, i, TS_FUNCTION_PREFIX_RE, 2, '(');
-    if (fnDecl) {
-      const block = findTsJsBlockEnd(maskedFile, i, { expectParenHeader: true });
-      const paramSig = fnDecl.openParenOnStartLine >= 0
-        ? extractBalancedParamSig(lines[i]!, line, fnDecl.openParenOnStartLine)
-        : '(...)';
-      i = recordCallableDeclaration(
-        maskedFile,
-        i,
-        'function',
-        fnDecl.name,
-        `${fnDecl.name}${paramSig}`,
-        block,
-        depth,
-        entries,
-        containerEndStack,
-      );
-      continue;
-    }
-
-    const classMatch = TS_CLASS_PREFIX_RE.exec(trimmed);
-    if (classMatch) {
-      const block = findTsJsBlockEnd(maskedFile, i, { skipHeaderGenerics: true });
-      entries.push({
-        kind: 'class',
-        name: classMatch[1]!,
-        startLine: lineNum,
-        endLine: block.endLine,
-        depth,
-      });
-      if (block.endLine === lineNum && block.bodyOpenCol >= 0) {
-        emitInlineBodyAmbiguities(line, block.bodyOpenCol + 1, line.length, true, lineNum, depth + 1, 'class', entries);
-        i++;
-        continue;
-      }
-      containerEndStack.push({ endLine: block.endLine, kind: 'class' });
-      i = block.bodyOpenCol >= 0 ? block.bodyOpenLine : i + 1;
-      continue;
-    }
-
-    const ifaceMatch = /^(?:export\s+(?:default\s+)?)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
-    if (ifaceMatch) {
-      const block = findTsJsBlockEnd(maskedFile, i, { skipHeaderGenerics: true });
-      if (depth === 0) {
-        entries.push({
-          kind: 'interface',
-          name: ifaceMatch[1]!,
-          startLine: lineNum,
-          endLine: block.endLine,
-          depth: 0,
-        });
-      }
-      i = block.endLine;
-      continue;
-    }
-
-    const typeDecl = matchDeclarationWithGenerics(codeLines, i, TS_TYPE_PREFIX_RE, 1, '=');
-    if (typeDecl) {
-      const block = findTsJsBlockEnd(maskedFile, i, { skipHeaderGenerics: true, braceBodyAllowed: false });
-      if (depth === 0) {
-        entries.push({
-          kind: 'type',
-          name: typeDecl.name,
-          startLine: lineNum,
-          endLine: block.endLine,
-          depth: 0,
-        });
-      }
-      i = block.endLine;
-      continue;
-    }
-
-    if (depth === 0) {
-      const enumMatch = /^(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
-      if (enumMatch) {
-        const block = findTsJsBlockEnd(maskedFile, i);
-        entries.push({
-          kind: 'enum',
-          name: enumMatch[1]!,
-          startLine: lineNum,
-          endLine: block.endLine,
-          depth: 0,
-        });
-        i = block.endLine;
-        continue;
-      }
-    }
-
-    let anonSearchStart = 0;
-    let skipAnonymous = false;
-    const lineOffset = line.indexOf(trimmed);
-    const destructuredVar = /^(?:export\s+(?:default\s+)?)?(?:const|let|var)\s*[\[{]/.exec(trimmed);
-    if (destructuredVar) {
-      const patternStartCol = lineOffset + destructuredVar[0].length - 1;
-      const assign = findDeclarationAssignment(maskedFile, i, patternStartCol);
-      if (!assign) {
-        i = findTsJsBlockEnd(maskedFile, i, { braceBodyAllowed: false, skipHeaderGenerics: true }).endLine;
-        continue;
-      }
-      if (assign.eqLineIdx > i) {
-        scanRuntimeCallbacksOnLine(maskedFile, assign.eqLineIdx, assign.eqCol + 1, depth, entries, containerEndStack);
-        i = assign.eqLineIdx + 1;
-        continue;
-      }
-      anonSearchStart = assign.eqCol + 1;
-    }
-
-    const constMatch = /^(?:export\s+(?:default\s+)?)?(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(trimmed);
-    if (constMatch) {
-      const afterName = trimmed.slice(constMatch[0].length);
-      const afterNameCol = lineOffset + constMatch[0].length;
-      const assign = findDeclarationAssignment(maskedFile, i, afterNameCol);
-      if (!assign) {
-        if (afterName.trimStart().startsWith(':')) {
-          i = findTsJsBlockEnd(maskedFile, i, { braceBodyAllowed: false, skipHeaderGenerics: true }).endLine;
-          continue;
-        }
-        skipAnonymous = true;
-      } else {
-        const rhsTrimmed = codeLines[assign.eqLineIdx]!.slice(assign.eqCol + 1).trim();
-        const headerText = collectArrowHeaderText(codeLines, assign.eqLineIdx, rhsTrimmed);
-        const arrowHeader = parseArrowHeader(headerText);
-        const isFnExpr = /^(?:async\s+)?function\b/.test(headerText.trimStart());
-        const startCol = assign.eqCol + 1;
-
-        if (arrowHeader.isArrow || isFnExpr) {
-          const block = findTsJsBlockEnd(maskedFile, assign.eqLineIdx, {
-            expectParenHeader: arrowHeader.hasParenHeader || isFnExpr,
-            isArrowFunction: arrowHeader.isArrow,
-            startCol,
-          });
-          i = recordCallableDeclaration(
-            maskedFile,
-            i,
-            'function',
-            constMatch[2]!,
-            constMatch[2]!,
-            block,
-            depth,
-            entries,
-            containerEndStack,
-          );
-          continue;
-        }
-
-        if (depth === 0 && trimmed.startsWith('export ')) {
-          const block = findTsJsBlockEnd(maskedFile, assign.eqLineIdx, { startCol, braceBodyAllowed: false });
-          entries.push({
-            kind: constMatch[1]!,
-            name: constMatch[2]!,
-            startLine: lineNum,
-            endLine: block.endLine,
-            depth,
-          });
-          i = block.endLine;
-          continue;
-        }
-
-        if (assign.eqLineIdx > i) {
-          scanRuntimeCallbacksOnLine(maskedFile, assign.eqLineIdx, startCol, depth, entries, containerEndStack);
-          i = assign.eqLineIdx + 1;
-          continue;
-        }
-
-        anonSearchStart = startCol;
-      }
-    }
-
-    if (parentKind === 'class') {
-      if (/^static\s*\{/.test(trimmed)) {
-        const block = findTsJsBlockEnd(maskedFile, i);
-        if (block.endLine > lineNum) {
-          containerEndStack.push({ endLine: block.endLine, kind: 'block' });
-          i = block.bodyOpenCol >= 0 ? block.bodyOpenLine : i + 1;
-        } else {
-          i++;
-        }
-        continue;
-      }
-
-      const methodDecl = matchDeclarationWithGenerics(codeLines, i, TS_METHOD_PREFIX_RE, 2, '(');
-      if (methodDecl && !CONTROL_FLOW_KEYWORDS.has(methodDecl.name)) {
-        const block = findTsJsBlockEnd(maskedFile, i, { expectParenHeader: true });
-        const paramSig = methodDecl.openParenOnStartLine >= 0
-          ? extractBalancedParamSig(lines[i]!, line, methodDecl.openParenOnStartLine)
-          : '(...)';
-        i = recordCallableDeclaration(
-          maskedFile,
-          i,
-          'method',
-          methodDecl.name,
-          `${methodDecl.name}${paramSig}`,
-          block,
-          depth,
-          entries,
-          containerEndStack,
-        );
-        continue;
-      }
-
-      const fieldMatch = TS_CLASS_FIELD_RE.exec(trimmed);
-      if (fieldMatch) {
-        const fieldName = fieldMatch[1]!;
-        const afterName = trimmed.slice(fieldMatch[0].length);
-        const afterNameCol = lineOffset + fieldMatch[0].length;
-        const assign = findDeclarationAssignment(maskedFile, i, afterNameCol);
-        if (assign) {
-          const rhsTrimmed = codeLines[assign.eqLineIdx]!.slice(assign.eqCol + 1).trim();
-          const startCol = assign.eqCol + 1;
-          const headerText = collectArrowHeaderText(codeLines, assign.eqLineIdx, rhsTrimmed);
-          const arrowHeader = parseArrowHeader(headerText);
-          const isFnExpr = /^(?:async\s+)?function\b/.test(headerText.trimStart());
-          if (arrowHeader.isArrow || isFnExpr) {
-            const block = findTsJsBlockEnd(maskedFile, assign.eqLineIdx, {
-              expectParenHeader: arrowHeader.hasParenHeader || isFnExpr,
-              isArrowFunction: arrowHeader.isArrow,
-              startCol,
-            });
-            i = recordCallableDeclaration(
-              maskedFile,
-              i,
-              'method',
-              fieldName,
-              fieldName,
-              block,
-              depth,
-              entries,
-              containerEndStack,
-            );
-            continue;
-          }
-          const block = findTsJsBlockEnd(maskedFile, assign.eqLineIdx, { startCol, braceBodyAllowed: false });
-          if (block.endLine > assign.eqLineIdx + 1) {
-            containerEndStack.push({ endLine: block.endLine, kind: 'field' });
-            scanRuntimeCallbacksOnLine(maskedFile, assign.eqLineIdx, startCol, containerEndStack.length, entries, containerEndStack);
-            i = assign.eqLineIdx + 1;
-            continue;
-          }
-          scanRuntimeCallbacksOnLine(maskedFile, assign.eqLineIdx, startCol, depth, entries, containerEndStack);
-          i = assign.eqLineIdx + 1;
-          continue;
-        }
-        if (afterName.trimStart().startsWith(':')) {
-          i = findTsJsBlockEnd(maskedFile, i, { braceBodyAllowed: false, skipHeaderGenerics: true }).endLine;
-          continue;
-        }
-        skipAnonymous = true;
-      }
-    }
-
-    if (
-      !skipAnonymous
-      && !/^(?:export\s+)?(?:type|interface|declare)\b/.test(trimmed)
-      && !/^[A-Za-z_$#][\w$]*\??\s*:\s*[^=]*=>[^=]*;$/.test(trimmed)
-    ) {
-      scanRuntimeCallbacksOnLine(maskedFile, i, anonSearchStart, depth, entries, containerEndStack);
-    }
-    i++;
-  }
-
-  return entries;
 }
 
 function getIndentWidth(line: string): number {
@@ -2693,12 +2674,12 @@ function detectLanguageAndParse(filePath: string, text: string, lines: string[])
     case '.tsx':
     case '.mts':
     case '.cts':
-      return { lang: 'typescript', entries: parseTsJsOutline(lines) };
+      return { lang: 'typescript', entries: parseTsJsOutline(text, ext) };
     case '.js':
     case '.jsx':
     case '.mjs':
     case '.cjs':
-      return { lang: 'javascript', entries: parseTsJsOutline(lines) };
+      return { lang: 'javascript', entries: parseTsJsOutline(text, ext) };
     case '.py':
     case '.pyw':
       return { lang: 'python', entries: parsePythonOutline(lines) };
