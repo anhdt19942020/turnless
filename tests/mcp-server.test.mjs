@@ -193,7 +193,7 @@ describe('TurnlessMcpServer handleMessage', () => {
       method: 'initialize',
       params: { protocolVersion: '2025-03-26' },
     });
-    assert.equal(defaultInit[0].result.serverInfo.version, '0.2.4');
+    assert.equal(defaultInit[0].result.serverInfo.version, '0.3.0');
     assert.equal(defaultInit[0].result.instructions, undefined);
 
     const listRes = await captureHandleMessage(defaultServer, {
