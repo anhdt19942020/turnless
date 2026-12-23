@@ -2,6 +2,18 @@
 
 All notable changes to `turnless` will be documented in this file.
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- **`batch_search` symbol locations:** New `outputMode: "symbols"` for `text` and `regex` queries returns grouped `path:start-end` addresses of the enclosing named definitions, without code. `content` mode may add up to 1,500 characters of these addresses after the original results. Each address can be passed to `batch_read.specs` as is. Lines that cannot be placed with confidence are marked `[unclassified]`.
+
+### Fixed
+- **TS/JS outline:** A token-based parser replaces the line-by-line one, so function ranges no longer run into the next definition. This corrects `batch_outline`, `batch_read` by name and the new symbol locations around generics, JSX, ternaries, destructuring defaults, `static {}` blocks and callbacks. Definitions that cannot be read on their own by line range are reported as ambiguous.
+
+### Known limits
+- Names exported through destructuring (`export const { a, b } = ...`) are not listed.
+- A JSX tag written with a space after `<`, U+2028 as a line end, identifiers written with unicode escapes, about 65 stacked type operators, and a regex or JSX that starts a line right after a statement without a semicolon can be misread.
+
 ## [0.2.4] - 2026-12-17
 
 ### Security
